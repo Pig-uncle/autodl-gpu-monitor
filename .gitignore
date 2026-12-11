@@ -5,7 +5,10 @@ __pycache__/
 *.py[cod]
 config.local.json
 build/
+build-colab/
 dist/
+dist-colab/
+share_build/
 *.spec
 *.zip
 .idea/

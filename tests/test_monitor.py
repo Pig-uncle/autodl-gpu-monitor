@@ -17,7 +17,9 @@ class MonitorTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.patches = [patch.object(m, 'LOCAL', self.root),
                         patch.object(m, 'JOURNAL', self.root / 'order.json'),
-                        patch.object(m, 'load_authorization', return_value='')]
+                        patch.object(m, 'load_authorization', return_value=''),
+                        patch.object(m.wechat_notify, 'load_settings',
+                                     return_value={'enabled': False, 'token': '', 'account_id': None})]
         for p in self.patches:
             p.start()
         self.config = copy.deepcopy(m.DEFAULTS)

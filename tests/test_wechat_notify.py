@@ -62,6 +62,19 @@ class WechatTests(unittest.TestCase):
         self.assertTrue(any('抢卡结果不受影响' in c.args[0] for c in worker.log.call_args_list))
         self.assertNotIn('secret', str(worker.log.call_args_list))
 
+    def test_success_notification_names_autodl_as_the_source(self):
+        worker = monitor.Monitor()
+        worker.log = Mock()
+        api = Mock()
+        api.call.return_value = {'id': 123}
+        with patch.object(monitor, 'AutoDL', return_value=api), \
+                patch.object(wechat, 'send_message') as send:
+            worker._notify_success({'uuid': 'instance-1', 'source': 'new'}, {'token': 'secret'})
+        args = send.call_args.args
+        self.assertEqual(args[2], 'AutoDL GPU 已运行')
+        self.assertTrue(args[3].startswith('AutoDL ·'))
+        self.assertIn('AutoDL 实例 instance-1', args[4])
+
     def test_one_success_triggers_at_most_one_notification(self):
         worker = monitor.Monitor()
         worker.log = Mock()

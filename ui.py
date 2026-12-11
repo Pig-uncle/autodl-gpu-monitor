@@ -15,12 +15,17 @@ from login_helper import (AUTH_PATH, load_authorization, login_and_update_config
 from monitor import (AutoDL, CONFIG_PATH, JOURNAL, LOCAL, ROOT, Monitor,
                      atomic_json, load_config, validate_config, clone_source, GIB)
 from order_history import list_history
+from update_checker import ReleaseChecker
+from colab_monitor import ColabMonitor
 import wechat_notify
 
 
 class App:
     def __init__(self):
         self.monitor = Monitor()
+        self.colab_monitor = ColabMonitor(LOCAL)
+        self.updates = ReleaseChecker(LOCAL / 'update-settings.json')
+        self.last_platform = 'autodl'
         self.lock = threading.RLock()
         self.login_status = 'idle'
         self.login_message = ''
@@ -28,6 +33,12 @@ class App:
         self.login_cancel = threading.Event()
         self.account_cache = None
         self.account_cached_at = 0
+        try:
+            self.colab_monitor.set_auto_keepalive(
+                bool(self.config('colab').get('colab_keep_alive', True))
+            )
+        except Exception:
+            pass
         self.account_lock = threading.Lock()
 
     def account(self, force=False):
@@ -37,11 +48,107 @@ class App:
                 self.account_cached_at = time.monotonic()
             return self.account_cache
 
+    def task_active(self):
+        return (self.monitor.snapshot()['active']
+                or self.colab_monitor.snapshot()['active'])
+
+    def start_task(self, config):
+        with self.lock:
+            if self.task_active():
+                raise ValueError('已有平台正在运行，请先停止当前任务')
+            self.last_platform = config['platform']
+            if config['platform'] == 'colab':
+                self.colab_monitor.start(config)
+            else:
+                self.monitor.start(config)
+
+    def task_status(self):
+        autodl = self.monitor.snapshot()
+        colab = self.colab_monitor.snapshot()
+        tasks = {'autodl': autodl, 'colab': colab}
+        active_platform = next((name for name, task in tasks.items() if task['active']), None)
+        selected_platform = active_platform or self.last_platform
+        selected = dict(tasks[selected_platform])
+        selected.update(platform=selected_platform,
+                        active=active_platform is not None,
+                        active_platform=active_platform, tasks=tasks)
+        return selected
+
+    def config(self, platform):
+        if platform == 'autodl':
+            if CONFIG_PATH.exists():
+                raw = json.loads(CONFIG_PATH.read_text(encoding='utf-8-sig'))
+                raw['platform'] = 'autodl'
+                return validate_config(raw, allow_missing_instance=True)
+            return load_config()
+        if platform != 'colab':
+            raise ValueError('请选择有效的平台')
+        path = LOCAL / 'colab-config.json'
+        if path.exists():
+            raw = json.loads(path.read_text(encoding='utf-8-sig'))
+        elif CONFIG_PATH.exists():
+            raw = json.loads(CONFIG_PATH.read_text(encoding='utf-8-sig'))
+        else:
+            raw = {}
+        raw['platform'] = 'colab'
+        return validate_config(raw, allow_missing_instance=True)
+
+    def save_config(self, platform, raw):
+        raw = dict(raw)
+        raw['platform'] = platform
+        config = validate_config(raw, allow_missing_instance=True)
+        path = CONFIG_PATH if platform == 'autodl' else LOCAL / 'colab-config.json'
+        atomic_json(path, config)
+        return config
+
+    def stop_task(self, platform=None):
+        with self.lock:
+            status = self.task_status()
+            active_platform = status['active_platform']
+            if platform and active_platform and platform != active_platform:
+                raise ValueError(f'当前运行的是 {active_platform}，不能停止 {platform} 任务')
+            if platform == 'autodl':
+                self.monitor.stop()
+            elif platform == 'colab':
+                self.colab_monitor.stop()
+            else:
+                self.monitor.stop()
+                self.colab_monitor.stop()
+
+    def colab_usage(self):
+        return self.colab_monitor.query_usage()
+
+    def stop_colab_session(self, session, endpoint=None):
+        self.colab_monitor.stop_session(session, endpoint=endpoint)
+        try:
+            usage = self.colab_monitor.query_usage()
+        except Exception:
+            usage = None
+        return {'ok': True, 'usage': usage}
+
+    def start_colab_keepalive(self, session, gpu_model=None):
+        self.colab_monitor.start_keepalive(session, gpu_model=gpu_model)
+        return {'ok': True, 'keepalive': self.colab_monitor.snapshot()['keepalive']}
+
+    def stop_colab_keepalive(self, remote=True):
+        self.colab_monitor.stop_keepalive(remote=remote)
+        return {'ok': True, 'keepalive': self.colab_monitor.snapshot()['keepalive']}
+
+    def set_colab_auto_keepalive(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError('自动保活开关参数无效')
+        with self.lock:
+            current = self.config('colab')
+            current['colab_keep_alive'] = enabled
+            self.save_config('colab', current)
+            self.colab_monitor.set_auto_keepalive(enabled)
+        return {'ok': True, 'auto_keepalive': enabled}
+
     def login(self):
         with self.lock:
             if self.login_thread and self.login_thread.is_alive():
                 return
-            if self.monitor.snapshot()['active']:
+            if self.task_active():
                 raise ValueError('请先停止抢卡，再重新登录')
             qr = LOCAL / 'login-qr.png'
             if qr.exists():
@@ -96,12 +203,16 @@ def make_handler(app):
                 if path == '/':
                     return self.send((Path(__file__).resolve().parent / 'web' / 'index.html').read_bytes(), mime='text/html; charset=utf-8')
                 if path == '/api/status':
-                    return self.send({**app.monitor.snapshot(), 'app_id': 'autodl-share-v1', 'app_root': str(ROOT.resolve()), 'logged_in': bool(load_authorization()),
+                    return self.send({**app.task_status(), 'app_id': 'autodl-share-v1', 'app_root': str(ROOT.resolve()), 'logged_in': bool(load_authorization()),
                         'login_status': app.login_status, 'login_message': app.login_message,
                         'qr_ready': app.login_status == 'waiting' and (LOCAL / 'login-qr.png').exists(),
-                        'has_order_record': JOURNAL.exists()})
+                        'has_order_record': JOURNAL.exists(), 'update': app.updates.snapshot()})
                 if path == '/api/config':
-                    return self.send(load_config())
+                    return self.send(app.config('autodl'))
+                if path == '/api/colab-config':
+                    return self.send(app.config('colab'))
+                if path == '/api/colab-usage':
+                    return self.send(app.colab_usage())
                 if path == '/api/order-history':
                     return self.send({'records': list_history(LOCAL, JOURNAL)})
                 if path == '/api/wechat-notification':
@@ -130,6 +241,12 @@ def make_handler(app):
                 raw = json.loads(self.rfile.read(length) or b'{}')
                 if not isinstance(raw, dict):
                     raise ValueError('配置格式错误')
+                if self.path == '/api/update/check':
+                    return self.send({'update': app.updates.request_check()})
+                if self.path == '/api/update/channel':
+                    return self.send({'update': app.updates.set_channel(raw.get('include_prerelease'))})
+                if self.path == '/api/update/later':
+                    return self.send({'update': app.updates.defer(raw.get('version'))})
                 if self.path == '/api/region-models':
                     return self.send({'models': AutoDL().region_gpu_models(raw.get('regions'))})
                 if self.path == '/api/bills':
@@ -161,6 +278,14 @@ def make_handler(app):
                     wechat_notify.send_message(settings, user.get('id'), 'AutoDL 通知测试',
                                                'GPU 监控', '通知配置测试，请查看微信消息。')
                     return self.send({'ok': True})
+                if self.path == '/api/colab-stop-session':
+                    return self.send(app.stop_colab_session(raw.get('session'), raw.get('endpoint')))
+                if self.path == '/api/colab-keepalive/start':
+                    return self.send(app.start_colab_keepalive(raw.get('session'), raw.get('gpu_model')))
+                if self.path == '/api/colab-keepalive/stop':
+                    return self.send(app.stop_colab_keepalive(remote=True))
+                if self.path == '/api/colab-keepalive/auto':
+                    return self.send(app.set_colab_auto_keepalive(raw.get('enabled')))
                 with app.lock:
                     if self.path == '/api/wechat-notification':
                         enabled, token, clear = raw.get('enabled'), raw.get('token', ''), raw.get('clear', False)
@@ -171,22 +296,33 @@ def make_handler(app):
                             account_id = AutoDL().call('GET', 'user/detail').get('id')
                         wechat_notify.save_settings(enabled, token, account_id, clear)
                         return self.send({'ok': True})
-                    if self.path in {'/api/config', '/api/start'}:
-                        if app.monitor.snapshot()['active']:
-                            raise ValueError('请先停止抢卡，再保存或启动')
+                    if self.path in {'/api/config', '/api/colab-config', '/api/start'}:
+                        if app.task_active():
+                            raise ValueError('已有平台正在运行，请先停止当前任务')
                         if app.login_thread and app.login_thread.is_alive():
                             raise ValueError('请先完成扫码登录')
-                        c = validate_config(raw, allow_missing_instance=self.path == '/api/config')
+                        platform = ('colab' if self.path == '/api/colab-config'
+                                    else raw.get('platform', 'autodl'))
+                        if self.path == '/api/config':
+                            platform = 'autodl'
+                        if platform not in {'autodl', 'colab'}:
+                            raise ValueError('请选择有效的平台')
+                        c = app.save_config(platform, raw)
                         if self.path == '/api/start':
-                            if not load_authorization():
+                            if c['platform'] == 'autodl' and not load_authorization():
                                 raise ValueError('请先扫码登录')
-                        atomic_json(CONFIG_PATH, c)
-                        if self.path == '/api/start':
-                            app.monitor.start(c)
+                            app.start_task(c)
                         return self.send({'ok': True})
                     if self.path == '/api/stop':
-                        app.monitor.stop()
+                        platform = raw.get('platform')
+                        if platform is not None and platform not in {'autodl', 'colab'}:
+                            raise ValueError('请选择有效的平台')
+                        app.stop_task(platform)
                         return self.send({'ok': True})
+                    if self.path == '/api/shutdown':
+                        self.send({'ok': True})
+                        threading.Thread(target=self.server.shutdown, daemon=True).start()
+                        return
                     if self.path == '/api/login':
                         app.login()
                         return self.send({'ok': True})
@@ -194,7 +330,7 @@ def make_handler(app):
                         app.login_cancel.set()
                         return self.send({'ok': True})
                     if self.path in {'/api/phone/send-code', '/api/phone/login'}:
-                        if app.monitor.snapshot()['active']:
+                        if app.task_active():
                             raise ValueError('请先停止抢卡，再重新登录')
                         if app.login_thread and app.login_thread.is_alive():
                             raise ValueError('微信扫码登录正在进行，请先关闭并等待二维码过期后再切换')
@@ -223,7 +359,7 @@ def make_handler(app):
                         source = clone_source(AutoDL(), c)
                         return self.send({'message': f"克隆源已关机 · 地区 {source['region']} · 已扩容 {source['disk_bytes']/GIB:g} GB · {source['chip_corp']} / {source['cpu_arch']}；配置符合检查条件"})
                     if self.path == '/api/reset-order':
-                        if app.monitor.snapshot()['active']:
+                        if app.task_active():
                             raise ValueError('请先停止抢卡')
                         if JOURNAL.exists():
                             fingerprint = raw.get('fingerprint')
@@ -252,24 +388,50 @@ def main():
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--no-browser', action='store_true')
     parser.add_argument('--start-monitor', action='store_true')
+    parser.add_argument('--colab', action='store_true',
+                        help='启动时切换到 Colab WSL CLI 模式')
+    parser.add_argument('--autodl', action='store_true',
+                        help='启动时切换到 AutoDL 模式')
     args = parser.parse_args()
     app = App()
     server = LocalServer(('127.0.0.1', args.port), make_handler(app))
-    if not CONFIG_PATH.exists():
-        atomic_json(CONFIG_PATH, load_config())
-    url = f'http://127.0.0.1:{args.port}'
-    print(f'AutoDL UI: {url}', flush=True)
-    if args.start_monitor:
-        app.monitor.start(load_config())
-    if not args.no_browser:
-        webbrowser.open(url)
     try:
+        if not CONFIG_PATH.exists():
+            atomic_json(CONFIG_PATH, load_config())
+        if args.colab:
+            app.last_platform = 'colab'
+        elif args.autodl:
+            app.last_platform = 'autodl'
+        app.updates.start()
+        url = f'http://127.0.0.1:{args.port}'
+        print('=' * 60, flush=True)
+        print('  AutoDL + Colab 抢卡控制台已启动', flush=True)
+        print('=' * 60, flush=True)
+        print(f'  控制台网址：{url}', flush=True)
+        print('  [接下来请这样做]', flush=True)
+        if not args.no_browser:
+            print('    1. 浏览器将自动打开上方网址（如未弹出，请手动复制到浏览器打开）', flush=True)
+        else:
+            print('    1. 请在浏览器中打开上方网址进入控制台', flush=True)
+        print('    2. 在网页内按「第 1 步 → 第 4 步」登录、配置并启动抢卡', flush=True)
+        print('    3. 抢卡期间请保持本窗口开启（可最小化，关闭窗口会停止监控）', flush=True)
+        print('    4. 如需退出服务，直接关闭本窗口或按 Ctrl+C', flush=True)
+        print('=' * 60, flush=True)
+        if args.start_monitor:
+            app.start_task(app.config(app.last_platform))
+        if not args.no_browser:
+            webbrowser.open(url)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        app.monitor.stop()
-        server.server_close()
+        app.updates.stop()
+        try:
+            app.monitor.stop()
+            app.colab_monitor.stop()
+            app.colab_monitor.stop_keepalive(remote=False)
+        finally:
+            server.server_close()
 
 
 if __name__ == '__main__':

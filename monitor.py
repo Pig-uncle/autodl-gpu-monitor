@@ -21,6 +21,9 @@ CONFIG_PATH = ROOT / 'config.local.json'
 JOURNAL = LOCAL / 'order.json'
 GIB = 1024 ** 3
 DEFAULTS = {
+    'platform': 'autodl',
+    'colab_gpu_models': ['T4', 'L4', 'G4', 'H100', 'A100'],
+    'colab_keep_alive': True,
     'instance_uuid': '',
     'strategy': 'parallel',
     'fallback_after_minutes': 10,
@@ -57,6 +60,22 @@ def atomic_json(path, value):
 def validate_config(raw, allow_missing_instance=False):
     c = copy.deepcopy(DEFAULTS)
     c.update({k: v for k, v in raw.items() if k in DEFAULTS})
+    if c['platform'] == 'colab':
+        if not isinstance(c['colab_gpu_models'], list) or not c['colab_gpu_models']:
+            raise ValueError('至少选择一个 Colab 显卡型号')
+        allowed = {'T4', 'L4', 'G4', 'H100', 'A100'}
+        models = [item.strip().upper() for item in c['colab_gpu_models']
+                  if isinstance(item, str) and item.strip()]
+        if len(models) != len(c['colab_gpu_models']) or any(item not in allowed for item in models):
+            raise ValueError('Colab 显卡仅支持 T4、L4、G4、H100、A100')
+        if len(set(models)) != len(models):
+            raise ValueError('Colab 显卡型号不可重复')
+        if type(c['colab_keep_alive']) is not bool:
+            raise ValueError('Colab 自动保活设置格式无效')
+        c['colab_gpu_models'] = models
+        return c
+    if c['platform'] != 'autodl':
+        raise ValueError('请选择有效的平台')
     if c['strategy'] not in {'existing_only', 'existing_then_new', 'new_only', 'parallel'}:
         raise ValueError('请选择有效的抢卡策略')
     if c['creation_method'] not in {'fresh', 'clone'}:
@@ -408,7 +427,7 @@ class Monitor:
             self.status['phase'] = 'success'
             should_notify = not self._wechat_attempted
             self._wechat_attempted = True
-        self.log(f"成功：实例 {result['uuid']} 已确认 GPU 运行中。抢卡已停止。")
+        self.log(f"AutoDL 成功：实例 {result['uuid']} 已确认 GPU 运行中。任务已停止。")
         if result.get('creation_method') == 'clone' and result.get('clone_copy_data'):
             self.log(f"数据盘复制状态：{result.get('clone_copy_status') or '未知'}；请在 AutoDL 控制台核对复制是否完成。")
         if should_notify:
@@ -422,11 +441,13 @@ class Monitor:
     def _notify_success(self, result, settings):
         try:
             user = AutoDL().call('GET', 'user/detail')
-            description = '新租或克隆实例' if result.get('source') == 'new' else '已有实例'
-            content = f"实例 {result['uuid']} 已确认 GPU 运行；请到 AutoDL 控制台查看。"
+            description = ('AutoDL · 新租或克隆实例' if result.get('source') == 'new'
+                           else 'AutoDL · 已有实例')
+            content = f"AutoDL 实例 {result['uuid']} 已确认 GPU 运行；请到 AutoDL 控制台查看。"
             if result.get('creation_method') == 'clone' and result.get('clone_copy_data'):
                 content += ' 数据盘复制状态请在控制台确认。'
-            wechat_notify.send_message(settings, user.get('id'), 'GPU 已运行', description, content)
+            wechat_notify.send_message(settings, user.get('id'), 'AutoDL GPU 已运行',
+                                       description, content)
             self.log('AutoDL 微信通知发送成功；请在微信中查看。')
         except Exception:
             self.log('AutoDL 微信通知发送失败，请检查开发者 Token、账号及微信绑定；抢卡结果不受影响。')

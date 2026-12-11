@@ -88,7 +88,8 @@ class CloneTests(unittest.TestCase):
   self.c.update(strategy='parallel',instance_uuid='original-1')
   api=self.api();api.instance.return_value={**self.row,'status':'running'}
   worker=m.Monitor();worker.log=Mock()
-  with patch.object(m,'AutoDL',return_value=api),patch.object(worker,'_run_parallel') as parallel:
+  with patch.object(m,'AutoDL',return_value=api),patch.object(worker,'_run_parallel') as parallel,patch.object(m,'JOURNAL') as journal:
+   journal.exists.return_value=False
    worker._run(self.c)
   parallel.assert_not_called();api.start.assert_not_called();self.assertEqual(worker.status['phase'],'error')
  def test_failed_clone_is_not_retried(self):
