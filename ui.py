@@ -144,8 +144,17 @@ class App:
     def logout_colab_auth(self):
         return self.colab_monitor.logout_auth()
 
-    def colab_session_url(self, session):
-        return self.colab_monitor.session_url(session)
+    def colab_session_url(self, session, endpoint=None):
+        return self.colab_monitor.session_url(session, endpoint=endpoint)
+
+    def start_colab_drivemount(self, session, path='/content/drive'):
+        return {'ok': True, 'drivemount': self.colab_monitor.start_drivemount(session, mount_path=path or '/content/drive')}
+
+    def continue_colab_drivemount(self):
+        return {'ok': True, 'drivemount': self.colab_monitor.continue_drivemount()}
+
+    def cancel_colab_drivemount(self):
+        return {'ok': True, 'drivemount': self.colab_monitor.cancel_drivemount()}
 
     def stop_colab_session(self, session, endpoint=None):
         self.colab_monitor.stop_session(session, endpoint=endpoint)
@@ -319,7 +328,13 @@ def make_handler(app):
                 if self.path == '/api/colab-stop-session':
                     return self.send(app.stop_colab_session(raw.get('session'), raw.get('endpoint')))
                 if self.path == '/api/colab-session-url':
-                    return self.send(app.colab_session_url(raw.get('session')))
+                    return self.send(app.colab_session_url(raw.get('session'), raw.get('endpoint')))
+                if self.path == '/api/colab-drivemount/start':
+                    return self.send(app.start_colab_drivemount(raw.get('session'), raw.get('path') or '/content/drive'))
+                if self.path == '/api/colab-drivemount/continue':
+                    return self.send(app.continue_colab_drivemount())
+                if self.path == '/api/colab-drivemount/cancel':
+                    return self.send(app.cancel_colab_drivemount())
                 if self.path == '/api/colab-auth/start':
                     return self.send(app.start_colab_auth())
                 if self.path == '/api/colab-auth/complete':
@@ -480,6 +495,7 @@ def stop_background_service(handle):
     try:
         app.monitor.stop()
         app.colab_monitor.stop()
+        app.colab_monitor.cancel_drivemount()
         app.colab_monitor.stop_keepalive(remote=False)
     finally:
         try:

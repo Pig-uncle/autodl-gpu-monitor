@@ -36,9 +36,14 @@ for (const name of [
     'colabPhase', 'colabAttempts', 'colabMessage', 'colabResult',
     'colabKeepAliveMsg', 'colabStopKeepAlive',
     'colabAuthBadge', 'colabAuthStatusText', 'colabAuthLogout',
+    'colabDriveOverlay', 'colabDriveDialog', 'colabDriveSessionText',
+    'colabDriveStatusMsg', 'colabDriveAuthBox', 'colabDriveAuthLink',
+    'colabDriveContinue', 'colabDriveCancel',
 ]) {
     ids[name] = new Elem();
 }
+ids.colabDriveDialog.show = function () { this.open = true; };
+ids.colabDriveDialog.close = function () { this.open = false; };
 
 const calls = [];
 const openedUrls = [];
@@ -57,6 +62,9 @@ const ctx = vm.createContext({
         }
         if (path === 'colab-session-url') {
             return { session: body.session, url: 'https://colab.research.google.com/notebooks/empty.ipynb' };
+        }
+        if (path === 'colab-drivemount/start') {
+            return { ok: true, drivemount: { active: true, phase: 'mounting', session: body.session, path: body.path, message: '正在挂载…' } };
         }
         if (path === 'colab-usage') {
             return {
@@ -99,13 +107,19 @@ vm.runInContext(code, ctx);
     const row = ids.colabSessions.children[0];
     const btns = row.children[1].children;
     assert.equal(btns[0].textContent, '浏览器打开');
-    assert.equal(btns[1].textContent, '开启保活');
-    assert.equal(btns[2].textContent, '停止释放');
+    assert.equal(btns[1].textContent, '挂载 Drive');
+    assert.equal(btns[2].textContent, '开启保活');
+    assert.equal(btns[3].textContent, '停止释放');
 
     await btns[0].onclick();
     assert.equal(openedUrls[0], 'https://colab.research.google.com/notebooks/empty.ipynb');
 
     await btns[1].onclick();
+    assert.equal(calls.find(c => c[0] === 'colab-drivemount/start')[1].session, 'gpu-monitor-a100-1');
+    assert.equal(ids.colabDriveDialog.open, true);
+    assert.equal(ids.colabSessions.children[0].children[1].children[1].textContent, '挂载中…');
+
+    await btns[2].onclick();
     assert.equal(calls.find(c => c[0] === 'colab-keepalive/start')[1].session, 'gpu-monitor-a100-1');
 
     ctx.task = {
@@ -118,27 +132,66 @@ vm.runInContext(code, ctx);
             'gpu-monitor-a100-1': { active: true, busy: false, session: 'gpu-monitor-a100-1', message: '后台 while 1 保活运行中' },
             'gpu-monitor-l4-2': { active: true, busy: true, session: 'gpu-monitor-l4-2', message: '内核忙碌中' },
         },
+        drivemount: {
+            active: true,
+            phase: 'awaiting_auth',
+            session: 'gpu-monitor-a100-1',
+            path: '/content/drive',
+            auth_url: 'https://accounts.google.com/o/oauth2/auth?drive=1',
+            message: '请在浏览器同意 Drive 访问权限',
+        },
+        mounted_drives: {},
         usage: null,
     };
     vm.runInContext('renderColabStatus(task)', ctx);
+    assert.equal(ids.colabDriveAuthBox.hidden, false);
+    assert.equal(ids.colabDriveAuthLink.href, 'https://accounts.google.com/o/oauth2/auth?drive=1');
+    assert.equal(openedUrls[1], 'https://accounts.google.com/o/oauth2/auth?drive=1');
+    assert.equal(ids.colabSessions.children[0].children[1].children[1].textContent, '待授权 Drive');
+    assert.equal(ids.colabSessions.children[0].children[1].children[1].className, 'small warn');
+    const startCallsBefore = calls.filter(c => c[0] === 'colab-drivemount/start').length;
+    ids.colabDriveDialog.open = false;
+    await ids.colabSessions.children[0].children[1].children[1].onclick();
+    assert.equal(ids.colabDriveDialog.open, true);
+    assert.equal(calls.filter(c => c[0] === 'colab-drivemount/start').length, startCallsBefore);
     assert.equal(ids.colabStopKeepAlive.disabled, false);
     assert.equal(ids.colabStopKeepAlive.textContent, '停止全部保活');
     assert.match(ids.colabKeepAliveMsg.textContent, /已同时保活 2 台机器/);
-    assert.equal(ids.colabSessions.children[0].children[1].children[1].textContent, '停止保活');
+    assert.equal(ids.colabSessions.children[0].children[1].children[2].textContent, '停止保活');
     assert.match(ids.colabSessions.children[0].children[0].children[1].textContent, /后台保活中/);
-    assert.equal(ids.colabSessions.children[1].children[1].children[1].textContent, '停止保活');
+    assert.equal(ids.colabSessions.children[1].children[1].children[2].textContent, '停止保活');
     assert.match(ids.colabSessions.children[1].children[0].children[1].textContent, /任务运行中，结束后自动恢复/);
 
-    await ids.colabSessions.children[0].children[1].children[1].onclick();
-    assert.equal(calls.find(c => c[0] === 'colab-keepalive/stop')[1].session, 'gpu-monitor-a100-1');
+    ctx.task.drivemount = {
+        active: false,
+        phase: 'success',
+        session: 'gpu-monitor-a100-1',
+        path: '/content/drive',
+        auth_url: null,
+        message: 'Google Drive 已成功挂载到 /content/drive。',
+    };
+    ctx.task.mounted_drives = {
+        'gpu-monitor-a100-1': { path: '/content/drive', mounted_at: 1700000008 },
+    };
+    vm.runInContext('renderColabStatus(task)', ctx);
+    assert.equal(ids.colabSessions.children[0].children[1].children[1].textContent, '✓ 已挂载 Drive');
+    assert.equal(ids.colabSessions.children[0].children[1].children[1].className, 'small mounted');
+    assert.match(ids.colabSessions.children[0].children[0].children[1].textContent, /已挂载 Drive \(\/content\/drive\)/);
+    assert.equal(ids.colabSessions.children[1].children[1].children[1].textContent, '挂载 Drive');
+    assert.equal(ids.colabSessions.children[1].children[1].children[1].className, 'small');
 
     await ids.colabSessions.children[0].children[1].children[2].onclick();
+    assert.equal(calls.find(c => c[0] === 'colab-keepalive/stop')[1].session, 'gpu-monitor-a100-1');
+
+    await ids.colabSessions.children[0].children[1].children[3].onclick();
     assert.ok(calls.some(c => c[0] === 'colab-stop-session'));
     assert.equal(ids.colabSessions.children.length, 0);
 
-    assert.match(html, /#loginOverlay,#colabLoginOverlay\{[^}]*z-index:1000/);
-    assert.match(html, /#loginDialog\[open\],#colabLoginDialog\[open\]\{[^}]*position:fixed[^}]*z-index:1001/);
+    assert.match(html, /button\.mounted\{[^}]*#6ee7b7/);
+    assert.match(html, /#loginOverlay,#colabLoginOverlay,#colabDriveOverlay\{[^}]*z-index:1000/);
+    assert.match(html, /#loginDialog\[open\],#colabLoginDialog\[open\],#colabDriveDialog\[open\]\{[^}]*position:fixed[^}]*z-index:1001/);
     assert.match(html, /<div id="colabLoginOverlay" hidden><\/div>/);
+    assert.match(html, /<div id="colabDriveOverlay" hidden><\/div>/);
     console.log('Colab usage, sessions, keep-alive UI rendering and actions: OK');
 })().catch(err => {
     console.error(err);

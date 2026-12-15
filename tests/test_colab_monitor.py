@@ -79,7 +79,20 @@ class ColabTests(unittest.TestCase):
         self.assertTrue(self.worker._unavailable('502 Bad Gateway'))
         self.assertTrue(self.worker._unavailable('504 Gateway Timeout'))
         self.assertTrue(self.worker._unavailable('ReadTimeout: HTTPSConnectionPool'))
+        self.assertTrue(self.worker._unavailable(
+            "[colab] Creating session 'gpu-monitor-g4-1'...\n"
+            "[colab] Backend returned HTTP 503 while allocating G4. If this is a newly entitled "
+            "or first-time Colab account, open https://colab.research.google.com/ once in a browser "
+            "to accept the Colab Terms of Service. Otherwise, capacity for this runtime may be "
+            "temporarily unavailable; wait and retry, try another accelerator, or check `colab sessions`."
+        ))
+        self.assertTrue(self.worker._unavailable('[colab] Backend returned HTTP 502 while allocating A100.'))
+        self.assertTrue(self.worker._unavailable('[colab] Backend returned HTTP 504 while allocating H100.'))
+        self.assertTrue(self.worker._unavailable(
+            '[colab] Allocation request for G4 timed out. Run `colab sessions` to check.'
+        ))
         self.assertFalse(self.worker._unavailable('OAuth credentials are invalid'))
+        self.assertFalse(self.worker._unavailable('Public API access denied; Backend returned HTTP 503'))
 
     def test_transient_network_errors_are_detected_and_retried(self):
         samples = [
@@ -306,6 +319,9 @@ class ColabTests(unittest.TestCase):
         self.assertEqual(run_cmd.call_args.args[0][-3:], ['url', '-s', 'gpu-monitor-a100-1'])
         self.assertEqual(res['session'], 'gpu-monitor-a100-1')
         self.assertTrue(res['url'].startswith('https://colab.research.google.com/'))
+        orphan = self.worker.session_url('?', endpoint='gpu-a100-s-1')
+        self.assertIn('gpu-a100-s-1', orphan['url'])
+        self.assertTrue(orphan['url'].startswith('https://colab.research.google.com/'))
 
     def test_colab_auth_ui_endpoints(self):
         app = ui.App()
@@ -345,10 +361,132 @@ class ColabTests(unittest.TestCase):
             comp.assert_called_once_with('4/abc')
 
         with patch.object(app.colab_monitor, 'session_url', return_value={'session': 'gpu-monitor-l4-1', 'url': 'https://colab.research.google.com/notebooks/empty.ipynb'}) as url_fn:
-            h = make_handler('/api/colab-session-url', {'session': 'gpu-monitor-l4-1'})
+            h = make_handler('/api/colab-session-url', {'session': 'gpu-monitor-l4-1', 'endpoint': 'ep-l4'})
             h.do_POST()
-            url_fn.assert_called_once_with('gpu-monitor-l4-1')
+            url_fn.assert_called_once_with('gpu-monitor-l4-1', endpoint='ep-l4')
             self.assertIn('colab.research.google.com', h.send.call_args.args[0]['url'])
+
+        with patch.object(app.colab_monitor, 'start_drivemount', return_value={'active': True, 'phase': 'mounting', 'session': 'gpu-monitor-l4-1'}) as dm_start:
+            h = make_handler('/api/colab-drivemount/start', {'session': 'gpu-monitor-l4-1', 'path': '/content/drive'})
+            h.do_POST()
+            dm_start.assert_called_once_with('gpu-monitor-l4-1', mount_path='/content/drive')
+            self.assertTrue(h.send.call_args.args[0]['ok'])
+
+        with patch.object(app.colab_monitor, 'continue_drivemount', return_value={'active': True, 'phase': 'authorizing'}) as dm_cont:
+            h = make_handler('/api/colab-drivemount/continue', {})
+            h.do_POST()
+            dm_cont.assert_called_once()
+            self.assertTrue(h.send.call_args.args[0]['ok'])
+
+        with patch.object(app.colab_monitor, 'cancel_drivemount', return_value={'active': False, 'phase': 'cancelled'}) as dm_cancel:
+            h = make_handler('/api/colab-drivemount/cancel', {})
+            h.do_POST()
+            dm_cancel.assert_called_once()
+            self.assertTrue(h.send.call_args.args[0]['ok'])
+
+    def test_drivemount_interactive_auth_and_continue(self):
+        import time
+        script = (
+            "import sys\n"
+            "print('[colab] Mounting Google Drive to /content/drive on gpu-monitor-a100-1...', flush=True)\n"
+            "print('[colab] REQUIRED: Google Drive Authorization needed.\\nPlease visit:\\n\\nhttps://accounts.google.com/o/oauth2/auth?test=1\\n', flush=True)\n"
+            "sys.stdout.write('Press Enter after you have granted access... ')\n"
+            "sys.stdout.flush()\n"
+            "sys.stdin.readline()\n"
+            "print('[colab] Credentials propagated. Resuming mount...', flush=True)\n"
+            "print('Mounted at /content/drive', flush=True)\n"
+        )
+        with patch.object(self.worker, 'auth_status', return_value={'logged_in': True}), \
+                patch.object(self.worker, '_colab_command', return_value=[sys.executable, '-c', script]):
+            self.worker.start_drivemount('gpu-monitor-a100-1', mount_path='/content/drive')
+            for _ in range(100):
+                dm = self.worker.snapshot()['drivemount']
+                if dm['phase'] == 'awaiting_auth':
+                    break
+                time.sleep(0.03)
+            dm = self.worker.snapshot()['drivemount']
+            self.assertEqual(dm['phase'], 'awaiting_auth')
+            self.assertEqual(dm['auth_url'], 'https://accounts.google.com/o/oauth2/auth?test=1')
+            self.worker.continue_drivemount()
+            for _ in range(100):
+                dm = self.worker.snapshot()['drivemount']
+                if not dm['active']:
+                    break
+                time.sleep(0.03)
+            dm = self.worker.snapshot()['drivemount']
+            self.assertEqual(dm['phase'], 'success')
+            self.assertIn('/content/drive', dm['message'])
+            self.assertEqual(
+                self.worker.snapshot()['mounted_drives']['gpu-monitor-a100-1']['path'],
+                '/content/drive',
+            )
+            reloaded = ColabMonitor(Path(self.temp.name))
+            self.assertEqual(
+                reloaded.snapshot()['mounted_drives']['gpu-monitor-a100-1']['path'],
+                '/content/drive',
+            )
+
+    def test_mounted_drives_hydrate_from_history_and_prune(self):
+        hist_dir = Path(self.temp.name) / 'colab_hist'
+        hist_dir.mkdir()
+        (hist_dir / 'gpu-monitor-a100-1.jsonl').write_text(
+            '\n'.join([
+                json.dumps({'event_type': 'automation', 'op': 'drivemount', 'path': '/content/drive'}),
+                json.dumps({'event_type': 'automation_result', 'op': 'drivemount',
+                            'outputs': [{'text': 'Drive already mounted at /content/drive; ...\n'}]}),
+            ]) + '\n',
+            encoding='utf-8',
+        )
+        (hist_dir / 'gpu-monitor-l4-2.jsonl').write_text(
+            '\n'.join([
+                json.dumps({'event_type': 'automation', 'op': 'drivemount', 'path': '/content/drive'}),
+                json.dumps({'event_type': 'automation_result', 'op': 'drivemount',
+                            'outputs': [{'output_type': 'error', 'ename': 'ValueError', 'evalue': 'mount failed'}]}),
+            ]) + '\n',
+            encoding='utf-8',
+        )
+        usage_out = 'Current balance: 500.00 compute units\nUsage rate: 12.00/hr\nActive assignments: 2\n'
+        sessions_out = (
+            '[gpu-monitor-a100-1] ep-1 | Hardware: A100 | Shape: Standard | Variant: GPU\n'
+            '[gpu-monitor-l4-2] ep-2 | Hardware: L4 | Shape: Standard | Variant: GPU\n'
+        )
+        with patch.object(self.worker, 'auth_status', return_value={'logged_in': True}), \
+                patch.object(ColabMonitor, '_colab_history_dir', return_value=hist_dir), \
+                patch.object(self.worker, '_run_command', side_effect=[
+                    (0, usage_out, False, False),
+                    (0, sessions_out, False, False),
+                ]):
+            info = self.worker.query_usage()
+        self.assertIn('gpu-monitor-a100-1', info['mounted_drives'])
+        self.assertNotIn('gpu-monitor-l4-2', info['mounted_drives'])
+
+        with patch.object(self.worker, '_run_command', return_value=(0, 'stopped', False, False)):
+            self.worker.stop_session('gpu-monitor-a100-1')
+        self.assertNotIn('gpu-monitor-a100-1', self.worker.snapshot()['mounted_drives'])
+
+        self.worker._record_mounted_drive('gpu-monitor-stale-9', '/content/drive')
+        with patch.object(self.worker, 'auth_status', return_value={'logged_in': True}), \
+                patch.object(ColabMonitor, '_colab_history_dir', return_value=hist_dir), \
+                patch.object(self.worker, '_run_command', side_effect=[
+                    (0, 'Current balance: 500.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n', False, False),
+                    (1, '[colab] No active sessions found on server.\n', False, False),
+                ]):
+            self.worker.query_usage()
+        self.assertEqual(self.worker.snapshot()['mounted_drives'], {})
+
+    def test_drivemount_remote_mount_error_not_marked_mounted(self):
+        import time
+        script = "print('ValueError: mount failed', flush=True)\n"
+        with patch.object(self.worker, 'auth_status', return_value={'logged_in': True}), \
+                patch.object(self.worker, '_colab_command', return_value=[sys.executable, '-c', script]):
+            self.worker.start_drivemount('gpu-monitor-l4-fail', mount_path='/content/drive')
+            for _ in range(100):
+                if not self.worker.snapshot()['drivemount']['active']:
+                    break
+                time.sleep(0.02)
+        snap = self.worker.snapshot()
+        self.assertEqual(snap['drivemount']['phase'], 'error')
+        self.assertNotIn('gpu-monitor-l4-fail', snap['mounted_drives'])
 
     def test_run_starts_keepalive_when_enabled(self):
         self.worker._preflight = Mock()

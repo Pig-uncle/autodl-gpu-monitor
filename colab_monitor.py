@@ -1,4 +1,5 @@
 """Colab GPU allocation, usage inspection, OAuth login, and keep-alive via bundled Colab CLI."""
+import codecs
 import copy
 import importlib.resources
 import json
@@ -102,8 +103,126 @@ class ColabMonitor:
         self._pending_oauth_flow = None
         self._auth_cache = None
         self._auth_checked_at = 0.0
+        self._drivemount_proc = None
+        self._drivemount_thread = None
+        self._drivemount_cancel = threading.Event()
+        self.drivemount_status = {
+            'active': False, 'phase': 'idle', 'session': None,
+            'path': '/content/drive', 'auth_url': None,
+            'message': '', 'output': '',
+        }
+        self.mounted_drives = self._load_mounted_drives()
         self.status = {'platform': 'colab', 'phase': 'idle', 'message': '等待开始',
                        'attempts': 0, 'started_at': None, 'result': None, 'logs': []}
+
+    def _mounted_drives_file(self):
+        return Path(self.log_dir) / 'colab-drives.json'
+
+    def _load_mounted_drives(self):
+        path = self._mounted_drives_file()
+        try:
+            if not path.is_file():
+                return {}
+            raw = json.loads(path.read_text(encoding='utf-8'))
+            if not isinstance(raw, dict):
+                return {}
+            result = {}
+            for sess, item in raw.items():
+                if not isinstance(sess, str) or not _VALID_ID_RE.fullmatch(sess):
+                    continue
+                if isinstance(item, dict):
+                    mount_path = item.get('path')
+                    if not isinstance(mount_path, str) or not mount_path.startswith('/'):
+                        mount_path = '/content/drive'
+                    mounted_at = item.get('mounted_at')
+                    result[sess] = {
+                        'path': mount_path,
+                        'mounted_at': float(mounted_at) if isinstance(mounted_at, (int, float)) else 0.0,
+                    }
+            return result
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def _save_mounted_drives_locked(self):
+        path = self._mounted_drives_file()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(self.mounted_drives, ensure_ascii=False, indent=2),
+                encoding='utf-8',
+            )
+        except OSError:
+            pass
+
+    def _record_mounted_drive(self, session, mount_path):
+        with self.lock:
+            self.mounted_drives[session] = {
+                'path': mount_path or '/content/drive',
+                'mounted_at': time.time(),
+            }
+            self._save_mounted_drives_locked()
+
+    def _remove_mounted_drive(self, session):
+        with self.lock:
+            if session in self.mounted_drives:
+                self.mounted_drives.pop(session, None)
+                self._save_mounted_drives_locked()
+
+    @staticmethod
+    def _colab_history_dir():
+        return Path.home() / '.config' / 'colab-cli' / 'history'
+
+    @classmethod
+    def _detect_drive_mount_from_history(cls, session):
+        if not isinstance(session, str) or not _VALID_ID_RE.fullmatch(session):
+            return None
+        hist_path = cls._colab_history_dir() / f'{session}.jsonl'
+        try:
+            if not hist_path.is_file():
+                return None
+            lines = hist_path.read_text(encoding='utf-8', errors='replace').splitlines()
+        except OSError:
+            return None
+        pending_path = None
+        mounted = None
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            etype = event.get('event_type')
+            if etype == 'session_terminated':
+                pending_path = None
+                mounted = None
+            elif etype == 'automation' and event.get('op') == 'drivemount':
+                p = event.get('path')
+                pending_path = p if isinstance(p, str) and p.startswith('/') else '/content/drive'
+            elif etype == 'automation_result' and event.get('op') == 'drivemount':
+                outputs = event.get('outputs')
+                if not isinstance(outputs, list):
+                    continue
+                has_error = any(
+                    isinstance(out, dict) and out.get('output_type') == 'error'
+                    for out in outputs
+                )
+                if has_error:
+                    continue
+                texts = ''.join(
+                    out.get('text', '')
+                    for out in outputs
+                    if isinstance(out, dict) and isinstance(out.get('text'), str)
+                ).lower()
+                if 'mounted at' in texts or 'already mounted' in texts:
+                    mounted = {
+                        'path': pending_path or '/content/drive',
+                        'mounted_at': time.time(),
+                    }
+        return mounted
 
     @property
     def keepalive_thread(self):
@@ -165,6 +284,10 @@ class ColabMonitor:
             data['auto_keepalive'] = self.auto_keepalive
             data['usage'] = copy.deepcopy(self.usage_info)
             data['colab_auth'] = copy.deepcopy(self._auth_cache)
+            dm = copy.deepcopy(self.drivemount_status)
+            dm['active'] = bool(self._drivemount_thread and self._drivemount_thread.is_alive())
+            data['drivemount'] = dm
+            data['mounted_drives'] = copy.deepcopy(self.mounted_drives)
             return data
 
     def set_auto_keepalive(self, enabled):
@@ -378,6 +501,7 @@ class ColabMonitor:
     _AUTH_ERROR_TERMS = (
         'oauth', 'credential', 'unauthorized', 'authentication', 'not logged in',
         'enter the authorization code', 'eof when reading a line',
+        'access denied', 'check auth access',
     )
     _NETWORK_ERROR_TOKENS = (
         'remotedisconnected', 'remote end closed connection',
@@ -405,16 +529,27 @@ class ColabMonitor:
     @classmethod
     def _unavailable(cls, output):
         variants = cls._text_variants(output)
+        if cls._is_auth_error(variants):
+            return False
         tokens = (
             'serviceunavailable', 'service unavailable',
             'badgateway', 'bad gateway',
             'gatewaytimeout', 'gateway timeout',
             'readtimeout', 'read timed out',
+            'backend returned http 502',
+            'backend returned http 503',
+            'backend returned http 504',
+            'backendreturnedhttp502',
+            'backendreturnedhttp503',
+            'backendreturnedhttp504',
+            'capacity for this runtime may be temporarily unavailable',
+            'capacityforthisruntimemaybetemporarilyunavailable',
         )
         return any(
             'allocation refused (precondition failed)' in item
             or ('backend rejected accelerator' in item
                 and ('quota' in item or 'entitlement' in item))
+            or ('allocation request' in item and 'timed out' in item)
             or any(token in item for token in tokens)
             for item in variants
         )
@@ -594,14 +729,46 @@ class ColabMonitor:
             raise ValueError('查询 Colab 运行中机器超时。')
         combined = f'{u_out}\n__COLAB_SESSIONS__\n{s_out}\n__COLAB_RC__:{u_rc}:{s_rc}\n'
         info = self._parse_usage_and_sessions(combined)
+        active_names = {
+            item['session']
+            for item in info['sessions']
+            if item.get('session') and item['session'] != '?'
+        }
         with self.lock:
+            changed = False
+            for stale in [s for s in self.mounted_drives if s not in active_names]:
+                self.mounted_drives.pop(stale, None)
+                changed = True
+            missing = [s for s in active_names if s not in self.mounted_drives]
+        detected = {}
+        for sess in missing:
+            found = self._detect_drive_mount_from_history(sess)
+            if found:
+                detected[sess] = found
+        with self.lock:
+            for sess, found in detected.items():
+                if sess not in self.mounted_drives:
+                    self.mounted_drives[sess] = found
+                    changed = True
+            if changed:
+                self._save_mounted_drives_locked()
+            info['mounted_drives'] = copy.deepcopy(self.mounted_drives)
             self.usage_info = copy.deepcopy(info)
         return info
 
-    def session_url(self, session):
-        if not isinstance(session, str) or not _VALID_ID_RE.fullmatch(session.strip()):
+    def session_url(self, session, endpoint=None):
+        if not isinstance(session, str) or not session.strip():
             raise ValueError('会话名称无效')
         session = session.strip()
+        if session == '?':
+            if not isinstance(endpoint, str) or not _VALID_ID_RE.fullmatch(endpoint.strip()):
+                raise ValueError('未命名会话需要提供有效的 endpoint')
+            ep = endpoint.strip()
+            host = 'https://colab.research.google.com'
+            url = f'{host}/notebooks/empty.ipynb?dbu=%2Ftun%2Fm%2F{ep}#datalabBackendUrl={host}/tun/m/{ep}'
+            return {'session': session, 'url': url}
+        if not _VALID_ID_RE.fullmatch(session):
+            raise ValueError('会话名称无效')
         auth = self.auth_status()
         if not auth.get('logged_in'):
             raise ValueError('尚未登录 Google Colab，请先点击「登录 Google Colab」完成授权。')
@@ -621,6 +788,233 @@ class ColabMonitor:
         if not host.endswith('.google.com'):
             raise ValueError('返回的 Colab 网页链接域名异常。')
         return {'session': session, 'url': url}
+
+    @staticmethod
+    def _extract_drive_auth_url(text):
+        marker = re.search(r'please\s+visit:\s*(https://[^\s]+)', text, re.IGNORECASE)
+        if marker:
+            return marker.group(1).strip()
+        for match in re.finditer(r'https://[^\s]+', text):
+            candidate = match.group(0).strip().rstrip('.')
+            host = (urlparse(candidate).hostname or '').lower()
+            if 'accounts.google.com' in host or 'oauth' in candidate.lower():
+                return candidate
+        return None
+
+    def start_drivemount(self, session, mount_path='/content/drive'):
+        if not isinstance(session, str) or not _VALID_ID_RE.fullmatch(session.strip()):
+            raise ValueError('仅支持为具名 Colab 会话一键挂载 Google Drive')
+        session = session.strip()
+        if not isinstance(mount_path, str) or not mount_path.strip().startswith('/'):
+            raise ValueError('挂载路径无效')
+        mount_path = mount_path.strip()
+        auth = self.auth_status()
+        if not auth.get('logged_in'):
+            raise ValueError('尚未登录 Google Colab，请先点击「登录 Google Colab」完成授权。')
+
+        with self.lock:
+            if self._drivemount_thread and self._drivemount_thread.is_alive():
+                raise ValueError('已有 Google Drive 挂载任务正在进行，请先完成或取消当前任务')
+            self._drivemount_cancel.clear()
+            self.drivemount_status.update(
+                active=True, phase='mounting', session=session, path=mount_path,
+                auth_url=None, output='',
+                message=f'正在为会话 {session} 挂载 Google Drive 到 {mount_path}…',
+            )
+            self._drivemount_thread = threading.Thread(
+                target=self._drivemount_worker, args=(session, mount_path),
+                name=f'colab-drivemount-{session}', daemon=True,
+            )
+            self._drivemount_thread.start()
+            return copy.deepcopy(self.drivemount_status)
+
+    def continue_drivemount(self):
+        with self.lock:
+            proc = self._drivemount_proc
+            phase = self.drivemount_status.get('phase')
+            if not proc or proc.poll() is not None or phase != 'awaiting_auth':
+                raise ValueError('当前没有等待确认的 Google Drive 授权任务')
+            try:
+                proc.stdin.write(b'\n')
+                proc.stdin.flush()
+            except OSError as exc:
+                raise ValueError(f'通知挂载进程继续失败：{exc}') from exc
+            self.drivemount_status.update(
+                phase='authorizing',
+                message='已提交确认，正在向云端机器写入 Drive 凭据并完成挂载…',
+            )
+            return copy.deepcopy(self.drivemount_status)
+
+    def cancel_drivemount(self):
+        with self.lock:
+            self._drivemount_cancel.set()
+            proc = self._drivemount_proc
+            thread = self._drivemount_thread
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=3)
+        with self.lock:
+            if self.drivemount_status.get('phase') in {'mounting', 'awaiting_auth', 'authorizing'}:
+                self.drivemount_status.update(
+                    active=False, phase='cancelled', auth_url=None,
+                    message='已取消 Google Drive 挂载。',
+                )
+            return copy.deepcopy(self.drivemount_status)
+
+    def _drivemount_worker(self, session, mount_path):
+        cmd = self._colab_command('drivemount', '-s', session, mount_path)
+        env = self._cli_env({
+            'PYTHONUNBUFFERED': '1',
+            'COLAB_CLI_NO_BROWSER': '1',
+        })
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                bufsize=0,
+                env=env,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+        except OSError as exc:
+            with self.lock:
+                self.drivemount_status.update(
+                    active=False, phase='error',
+                    message=f'启动 Google Drive 挂载失败：{exc}',
+                )
+            return
+
+        with self.lock:
+            self._drivemount_proc = proc
+
+        decoder = codecs.getincrementaldecoder('utf-8')('replace')
+        parts = []
+
+        def read_stream():
+            fd = proc.stdout.fileno()
+            while True:
+                try:
+                    raw = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not raw:
+                    break
+                text = decoder.decode(raw, final=False)
+                if not text:
+                    continue
+                parts.append(text)
+                joined = self._strip_ansi(''.join(parts))
+                lowered = joined.lower()
+                with self.lock:
+                    self.drivemount_status['output'] = joined[-1200:].strip()
+                    if self.drivemount_status['phase'] == 'mounting':
+                        if 'press enter after you have granted access' in lowered:
+                            auth_url = self._extract_drive_auth_url(joined)
+                            self.drivemount_status.update(
+                                phase='awaiting_auth',
+                                auth_url=auth_url or self.drivemount_status.get('auth_url'),
+                                message='Google 要求在浏览器同意 Drive 访问权限；同意后点击下方「我已同意，继续挂载」。',
+                            )
+                        elif 'credentials propagated' in lowered:
+                            self.drivemount_status.update(
+                                phase='authorizing',
+                                message='凭据已透传，正在完成 Google Drive 挂载…',
+                            )
+            tail = decoder.decode(b'', final=True)
+            if tail:
+                parts.append(tail)
+
+        reader = threading.Thread(target=read_stream, daemon=True)
+        reader.start()
+
+        deadline = time.monotonic() + 360
+        timed_out = False
+        try:
+            while proc.poll() is None:
+                if self._drivemount_cancel.wait(0.25):
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    break
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        finally:
+            reader.join(timeout=2)
+            for stream in (proc.stdin, proc.stdout):
+                if stream:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            with self.lock:
+                if self._drivemount_proc is proc:
+                    self._drivemount_proc = None
+
+        output = self._strip_ansi(''.join(parts)).strip()
+        lowered = output.lower()
+        if self._drivemount_cancel.is_set():
+            with self.lock:
+                self.drivemount_status.update(
+                    active=False, phase='cancelled', auth_url=None,
+                    output=output[-1200:], message='已取消 Google Drive 挂载。',
+                )
+            return
+        if timed_out:
+            with self.lock:
+                self.drivemount_status.update(
+                    active=False, phase='error', auth_url=None,
+                    output=output[-1200:], message='Google Drive 挂载超时，请重试。',
+                )
+            self.log(f'Colab 会话 {session} 挂载 Google Drive 超时。')
+            return
+        failed_prop = any(token in lowered for token in (
+            'could not be propagated',
+            'not found',
+            'mount failed',
+            'traceback (most recent call last)',
+            'valueerror:',
+            'credential propagation was unsuccessful',
+        ))
+        if proc.returncode == 0 and not failed_prop:
+            already = 'already mounted' in lowered
+            msg = (
+                f'Google Drive 已挂载在 {mount_path}（此前已挂载）。'
+                if already else f'Google Drive 已成功挂载到 {mount_path}。'
+            )
+            self._record_mounted_drive(session, mount_path)
+            with self.lock:
+                self.drivemount_status.update(
+                    active=False, phase='success', auth_url=None,
+                    output=output[-1200:], message=msg,
+                )
+            self.log(f'Colab 会话 {session}：{msg}')
+        else:
+            detail = self._failure_message(output) if output else f'退出码 {proc.returncode}'
+            if 'could not be propagated' in lowered:
+                detail = 'Drive 凭据未能写入云端机器，请确认浏览器中授权的是与 Colab 登录相同的 Google 账号。'
+            with self.lock:
+                self.drivemount_status.update(
+                    active=False, phase='error', auth_url=None,
+                    output=output[-1200:], message=f'挂载 Google Drive 失败：{detail}',
+                )
+            self.log(f'Colab 会话 {session} 挂载 Google Drive 失败：{detail}')
 
     def stop_session(self, session, endpoint=None):
         if not isinstance(session, str) or not session.strip():
@@ -651,6 +1045,8 @@ class ColabMonitor:
             raise ValueError('停止 Colab 机器超时。')
         if returncode != 0:
             raise ValueError(f'停止 Colab 机器失败：{self._failure_message(output)}')
+        if session != '?':
+            self._remove_mounted_drive(session)
         self.log(f'Colab 会话 {session if session != "?" else endpoint} 已停止释放。')
 
     def _exec_session(self, session, code, timeout=30):
@@ -789,6 +1185,7 @@ class ColabMonitor:
             try:
                 kstate = self._session_kernel_state(session)
                 if kstate == 'gone':
+                    self._remove_mounted_drive(session)
                     msg = '会话已失效或已释放，保活自动停止。'
                     self._finish_keepalive_state(session, entry, 'stopped', msg)
                     self.log(f'Colab 会话 {session} 已停止，后台保活结束。')
@@ -808,6 +1205,7 @@ class ColabMonitor:
 
                 state, pid = self._ensure_remote_keepalive(session)
                 if state == 'gone':
+                    self._remove_mounted_drive(session)
                     msg = '会话已失效或已释放，保活自动停止。'
                     self._finish_keepalive_state(session, entry, 'stopped', msg)
                     self.log(f'Colab 会话 {session} 已停止，后台保活结束。')

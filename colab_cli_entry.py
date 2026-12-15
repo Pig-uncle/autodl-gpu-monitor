@@ -17,6 +17,10 @@ def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     os.environ.setdefault('PYTHONUTF8', '1')
 
+    if os.environ.get('COLAB_CLI_NO_BROWSER') == '1':
+        import webbrowser
+        webbrowser.open = lambda *_a, **_kw: False
+
     if len(args) == 2 and args[0] == '--unassign':
         from colab_cli.common import state
         state.client.unassign(args[1])
