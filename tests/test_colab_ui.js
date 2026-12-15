@@ -135,6 +135,10 @@ vm.runInContext(code, ctx);
     await ids.colabSessions.children[0].children[1].children[2].onclick();
     assert.ok(calls.some(c => c[0] === 'colab-stop-session'));
     assert.equal(ids.colabSessions.children.length, 0);
+
+    assert.match(html, /#loginOverlay,#colabLoginOverlay\{[^}]*z-index:1000/);
+    assert.match(html, /#loginDialog\[open\],#colabLoginDialog\[open\]\{[^}]*position:fixed[^}]*z-index:1001/);
+    assert.match(html, /<div id="colabLoginOverlay" hidden><\/div>/);
     console.log('Colab usage, sessions, keep-alive UI rendering and actions: OK');
 })().catch(err => {
     console.error(err);
