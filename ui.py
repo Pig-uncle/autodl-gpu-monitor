@@ -4,11 +4,25 @@ import hashlib
 import json
 import re
 import socket
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import threading
 import time
 import webbrowser
+
+_CLIENT_DISCONNECT_ERRORS = (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)
+
+
+def _web_file(name):
+    candidates = [Path(__file__).resolve().parent / 'web' / name]
+    meipass = getattr(sys, '_MEIPASS', None)
+    if meipass:
+        candidates.insert(0, Path(meipass) / 'web' / name)
+    for path in candidates:
+        if path.is_file():
+            return path
+    return candidates[0]
 
 from login_helper import (AUTH_PATH, load_authorization, login_and_update_config,
                           send_phone_code, phone_login)
@@ -118,6 +132,21 @@ class App:
     def colab_usage(self):
         return self.colab_monitor.query_usage()
 
+    def colab_auth(self, force=False):
+        return self.colab_monitor.auth_status(force=force)
+
+    def start_colab_auth(self):
+        return self.colab_monitor.start_auth()
+
+    def complete_colab_auth(self, code):
+        return self.colab_monitor.complete_auth(code)
+
+    def logout_colab_auth(self):
+        return self.colab_monitor.logout_auth()
+
+    def colab_session_url(self, session):
+        return self.colab_monitor.session_url(session)
+
     def stop_colab_session(self, session, endpoint=None):
         self.colab_monitor.stop_session(session, endpoint=endpoint)
         try:
@@ -128,11 +157,13 @@ class App:
 
     def start_colab_keepalive(self, session, gpu_model=None):
         self.colab_monitor.start_keepalive(session, gpu_model=gpu_model)
-        return {'ok': True, 'keepalive': self.colab_monitor.snapshot()['keepalive']}
+        snap = self.colab_monitor.snapshot()
+        return {'ok': True, 'keepalive': snap['keepalive'], 'keepalives': snap['keepalives']}
 
-    def stop_colab_keepalive(self, remote=True):
-        self.colab_monitor.stop_keepalive(remote=remote)
-        return {'ok': True, 'keepalive': self.colab_monitor.snapshot()['keepalive']}
+    def stop_colab_keepalive(self, session=None, remote=True):
+        self.colab_monitor.stop_keepalive(session=session, remote=remote)
+        snap = self.colab_monitor.snapshot()
+        return {'ok': True, 'keepalive': snap['keepalive'], 'keepalives': snap['keepalives']}
 
     def set_colab_auto_keepalive(self, enabled):
         if type(enabled) is not bool:
@@ -186,14 +217,17 @@ def make_handler(app):
         def send(self, value, status=200, mime='application/json; charset=utf-8'):
             if not isinstance(value, bytes):
                 value = json.dumps(value, ensure_ascii=False).encode('utf-8')
-            self.send_response(status)
-            self.send_header('Content-Type', mime)
-            self.send_header('Content-Length', str(len(value)))
-            self.send_header('Cache-Control', 'no-store')
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            self.send_header('X-Frame-Options', 'DENY')
-            self.end_headers()
-            self.wfile.write(value)
+            try:
+                self.send_response(status)
+                self.send_header('Content-Type', mime)
+                self.send_header('Content-Length', str(len(value)))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.send_header('X-Frame-Options', 'DENY')
+                self.end_headers()
+                self.wfile.write(value)
+            except _CLIENT_DISCONNECT_ERRORS:
+                return
 
         def do_GET(self):
             if not self.allowed():
@@ -201,7 +235,7 @@ def make_handler(app):
             path = self.path.split('?')[0]
             try:
                 if path == '/':
-                    return self.send((Path(__file__).resolve().parent / 'web' / 'index.html').read_bytes(), mime='text/html; charset=utf-8')
+                    return self.send(_web_file('index.html').read_bytes(), mime='text/html; charset=utf-8')
                 if path == '/api/status':
                     return self.send({**app.task_status(), 'app_id': 'autodl-share-v1', 'app_root': str(ROOT.resolve()), 'logged_in': bool(load_authorization()),
                         'login_status': app.login_status, 'login_message': app.login_message,
@@ -213,6 +247,8 @@ def make_handler(app):
                     return self.send(app.config('colab'))
                 if path == '/api/colab-usage':
                     return self.send(app.colab_usage())
+                if path == '/api/colab-auth':
+                    return self.send(app.colab_auth(force='refresh=1' in self.path))
                 if path == '/api/order-history':
                     return self.send({'records': list_history(LOCAL, JOURNAL)})
                 if path == '/api/wechat-notification':
@@ -228,6 +264,8 @@ def make_handler(app):
                     regions = api.call('GET', 'region/list')
                     return self.send({'models': models, 'images': api.images(), 'regions': regions})
                 return self.send({'error': '未找到'}, 404)
+            except _CLIENT_DISCONNECT_ERRORS:
+                return
             except Exception as exc:
                 return self.send({'error': str(exc)}, 400)
 
@@ -280,10 +318,18 @@ def make_handler(app):
                     return self.send({'ok': True})
                 if self.path == '/api/colab-stop-session':
                     return self.send(app.stop_colab_session(raw.get('session'), raw.get('endpoint')))
+                if self.path == '/api/colab-session-url':
+                    return self.send(app.colab_session_url(raw.get('session')))
+                if self.path == '/api/colab-auth/start':
+                    return self.send(app.start_colab_auth())
+                if self.path == '/api/colab-auth/complete':
+                    return self.send(app.complete_colab_auth(raw.get('code')))
+                if self.path == '/api/colab-auth/logout':
+                    return self.send(app.logout_colab_auth())
                 if self.path == '/api/colab-keepalive/start':
                     return self.send(app.start_colab_keepalive(raw.get('session'), raw.get('gpu_model')))
                 if self.path == '/api/colab-keepalive/stop':
-                    return self.send(app.stop_colab_keepalive(remote=True))
+                    return self.send(app.stop_colab_keepalive(session=raw.get('session'), remote=True))
                 if self.path == '/api/colab-keepalive/auto':
                     return self.send(app.set_colab_auto_keepalive(raw.get('enabled')))
                 with app.lock:
@@ -321,7 +367,12 @@ def make_handler(app):
                         return self.send({'ok': True})
                     if self.path == '/api/shutdown':
                         self.send({'ok': True})
-                        threading.Thread(target=self.server.shutdown, daemon=True).start()
+                        callback = getattr(self.server, 'on_external_shutdown', None)
+                        def _trigger():
+                            self.server.shutdown()
+                            if callable(callback):
+                                callback()
+                        threading.Thread(target=_trigger, daemon=True).start()
                         return
                     if self.path == '/api/login':
                         app.login()
@@ -369,6 +420,8 @@ def make_handler(app):
                             JOURNAL.rename(LOCAL / f'order-archived-{time.time_ns()}.json')
                         return self.send({'ok': True})
                 return self.send({'error': '未找到'}, 404)
+            except _CLIENT_DISCONNECT_ERRORS:
+                return
             except Exception as exc:
                 return self.send({'error': str(exc)}, 400)
     return Handler
@@ -382,6 +435,58 @@ class LocalServer(ThreadingHTTPServer):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
 
+    def handle_error(self, request, client_address):
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, _CLIENT_DISCONNECT_ERRORS):
+            return
+        super().handle_error(request, client_address)
+
+
+def start_background_service(port=18765, platform=None, start_monitor=False,
+                             on_external_shutdown=None):
+    app = App()
+    server = LocalServer(('127.0.0.1', port), make_handler(app))
+    server.on_external_shutdown = on_external_shutdown
+    try:
+        if not CONFIG_PATH.exists():
+            atomic_json(CONFIG_PATH, load_config())
+        if platform in {'autodl', 'colab'}:
+            app.last_platform = platform
+        app.updates.start()
+        if start_monitor:
+            app.start_task(app.config(app.last_platform))
+        thread = threading.Thread(target=server.serve_forever, name='local-ui-http', daemon=True)
+        thread.start()
+        return {'app': app, 'server': server, 'thread': thread, 'url': f'http://127.0.0.1:{port}'}
+    except Exception:
+        app.updates.stop()
+        server.server_close()
+        raise
+
+
+def stop_background_service(handle):
+    if not handle:
+        return
+    server = handle['server']
+    app = handle['app']
+    thread = handle['thread']
+    try:
+        server.shutdown()
+    except Exception:
+        pass
+    if thread and thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout=3)
+    app.updates.stop()
+    try:
+        app.monitor.stop()
+        app.colab_monitor.stop()
+        app.colab_monitor.stop_keepalive(remote=False)
+    finally:
+        try:
+            server.server_close()
+        except Exception:
+            pass
+
 
 def main():
     parser = argparse.ArgumentParser(description='AutoDL 自动开机 / 抢卡控制台')
@@ -389,7 +494,7 @@ def main():
     parser.add_argument('--no-browser', action='store_true')
     parser.add_argument('--start-monitor', action='store_true')
     parser.add_argument('--colab', action='store_true',
-                        help='启动时切换到 Colab WSL CLI 模式')
+                        help='启动时切换到 Colab 模式')
     parser.add_argument('--autodl', action='store_true',
                         help='启动时切换到 AutoDL 模式')
     args = parser.parse_args()

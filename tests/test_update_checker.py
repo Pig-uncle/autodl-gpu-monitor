@@ -41,6 +41,15 @@ class GitHubReleaseTests(unittest.TestCase):
             self.assertNotIn('Authorization', request.headers)
             self.assertNotIn('Cookie', request.headers)
 
+    def test_accepts_windows_setup_installer_asset(self):
+        row = {
+            'tag_name': 'v0.4.0', 'draft': False, 'prerelease': False,
+            'assets': [{'name': 'AutoDL-GPU-Monitor-Setup-v0.4.0.exe', 'state': 'uploaded', 'size': 456}],
+        }
+        parsed = updates.windows_release(row)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.tag, 'v0.4.0')
+
 
 class ReleaseCheckerTests(unittest.TestCase):
     def setUp(self):

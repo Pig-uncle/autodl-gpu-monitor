@@ -34,9 +34,11 @@ class ColabTests(unittest.TestCase):
                 })
 
     def test_assignment_sets_zero_cli_retries(self):
-        command = self.worker._wsl_command('A100', 'gpu-monitor-a100-1')
-        self.assertIn('COLAB_CLI_ASSIGN_RETRIES=0', command[4])
-        self.assertIn('colab new --session gpu-monitor-a100-1 --gpu A100', command[4])
+        command = self.worker._allocate_command('A100', 'gpu-monitor-a100-1')
+        self.assertEqual(command[-5:], ['new', '--session', 'gpu-monitor-a100-1', '--gpu', 'A100'])
+        with patch.object(self.worker, '_run_command', return_value=(0, 'ready', False, False)) as run_cmd:
+            self.worker._allocate('A100')
+        self.assertEqual(run_cmd.call_args.kwargs['extra_env'], {'COLAB_CLI_ASSIGN_RETRIES': '0'})
 
     def test_custom_order_skips_unavailable_gpu_and_stops_on_success(self):
         self.worker._preflight = Mock()
@@ -79,9 +81,43 @@ class ColabTests(unittest.TestCase):
         self.assertTrue(self.worker._unavailable('ReadTimeout: HTTPSConnectionPool'))
         self.assertFalse(self.worker._unavailable('OAuth credentials are invalid'))
 
+    def test_transient_network_errors_are_detected_and_retried(self):
+        samples = [
+            "ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))",
+            "SSLError: HTTPSConnectionPool(host='colab.research.google.com', port=443): "
+            "Max retries exceeded (Caused by SSLError(SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] "
+            "EOF occurred in violation of protocol')))",
+            'ProxyError: Unable to connect to proxy',
+            '\r\n'.join('RemoteDisconnected'),
+        ]
+        for text in samples:
+            with self.subTest(text=text[:40]):
+                self.assertTrue(self.worker._transient_network_error(text))
+        self.assertFalse(self.worker._transient_network_error('OAuth credentials are invalid'))
+        self.assertFalse(self.worker._transient_network_error('OAuth ConnectionError unauthorized'))
+        self.assertFalse(self.worker._transient_network_error('Invalid accelerator option'))
+
+    def test_allocate_skips_on_transient_network_disconnect_without_stopping(self):
+        self.worker._preflight = Mock()
+        disconnect_out = (
+            "ConnectionError: ('Connection aborted.', "
+            "RemoteDisconnected('Remote end closed connection without response'))"
+        )
+        with patch.object(
+            self.worker, '_run_command',
+            side_effect=[(1, disconnect_out, False, False), (0, 'ready', False, False)],
+        ):
+            self.worker._run(['G4', 'A100'], keep_alive=False)
+        snap = self.worker.snapshot()
+        self.assertEqual(snap['phase'], 'success')
+        self.assertEqual(snap['result']['gpu_model'], 'A100')
+        logs = [row['text'] for row in snap['logs']]
+        self.assertTrue(any('网络/代理连接中断' in text for text in logs))
+        self.assertFalse(any('G4 当前不可分配' in text for text in logs))
+
     def test_allocate_drains_large_output_without_deadlock(self):
         script = 'import sys; print("x" * 20000); print("Service Unavailable"); sys.exit(1)'
-        with patch.object(self.worker, '_wsl_command', return_value=[sys.executable, '-c', script]):
+        with patch.object(self.worker, '_allocate_command', return_value=[sys.executable, '-c', script]):
             result, output = self.worker._allocate('L4')
         self.assertIs(result, False)
         self.assertGreater(len(output), 20000)
@@ -89,7 +125,7 @@ class ColabTests(unittest.TestCase):
     def test_allocate_times_out_and_skips_model(self):
         worker = ColabMonitor(Path(self.temp.name), allocate_timeout=0.3)
         script = 'import time; time.sleep(5)'
-        with patch.object(worker, '_wsl_command', return_value=[sys.executable, '-c', script]):
+        with patch.object(worker, '_allocate_command', return_value=[sys.executable, '-c', script]):
             result, _ = worker._allocate('L4')
         self.assertIs(result, False)
         self.assertIn('超时', worker.snapshot()['message'])
@@ -208,17 +244,21 @@ class ColabTests(unittest.TestCase):
             })
 
     def test_query_usage_parses_balance_rate_and_sessions(self):
-        sample = (
+        usage_out = (
             '\n[colab] A new version of Colab CLI is available: 0.8.1\n'
             'Current balance: 761.53 compute units\n'
             'Usage rate: 12.32/hr\n'
             'Active assignments: 2\n'
-            '__COLAB_SESSIONS__\n'
+        )
+        sessions_out = (
             '[gpu-monitor-a100-1] gpu-a100-s-1 | Hardware: A100 | Shape: Standard | Variant: GPU\n'
             '[?] gpu-l4-s-2 | Hardware: L4 | Shape: Standard | Variant: GPU\n'
-            '__COLAB_RC__:0:0\n'
         )
-        with patch.object(self.worker, '_run_command', return_value=(0, sample, False, False)):
+        with patch.object(self.worker, 'auth_status', return_value={'logged_in': True, 'email': 'u@example.com'}), \
+                patch.object(self.worker, '_run_command', side_effect=[
+                    (0, usage_out, False, False),
+                    (0, sessions_out, False, False),
+                ]):
             info = self.worker.query_usage()
         self.assertAlmostEqual(info['balance'], 761.53)
         self.assertAlmostEqual(info['rate_hourly'], 12.32)
@@ -231,15 +271,17 @@ class ColabTests(unittest.TestCase):
         self.assertEqual(self.worker.snapshot()['usage']['assignments_count'], 2)
 
     def test_query_usage_handles_empty_sessions(self):
-        sample = (
+        usage_out = (
             'Current balance: 100.00 compute units\n'
             'Usage rate: 0.00/hr\n'
             'Active assignments: 0\n'
-            '__COLAB_SESSIONS__\n'
-            '[colab] No active sessions found on server.\n'
-            '__COLAB_RC__:0:1\n'
         )
-        with patch.object(self.worker, '_run_command', return_value=(0, sample, False, False)):
+        sessions_out = '[colab] No active sessions found on server.\n'
+        with patch.object(self.worker, 'auth_status', return_value={'logged_in': True, 'email': None}), \
+                patch.object(self.worker, '_run_command', side_effect=[
+                    (0, usage_out, False, False),
+                    (1, sessions_out, False, False),
+                ]):
             info = self.worker.query_usage()
         self.assertEqual(info['sessions'], [])
         self.assertEqual(info['assignments_count'], 0)
@@ -251,11 +293,62 @@ class ColabTests(unittest.TestCase):
             self.worker.stop_session('?')
         with patch.object(self.worker, '_run_command', return_value=(0, 'stopped', False, False)) as run_cmd:
             self.worker.stop_session('gpu-monitor-l4-1')
-        self.assertIn('colab stop -s gpu-monitor-l4-1', run_cmd.call_args.args[0][4])
+        self.assertEqual(run_cmd.call_args.args[0][-3:], ['stop', '-s', 'gpu-monitor-l4-1'])
         with patch.object(self.worker, '_run_command', return_value=(0, 'ok', False, False)) as run_cmd:
             self.worker.stop_session('?', endpoint='gpu-l4-s-2')
-        self.assertIn('unassign', run_cmd.call_args.args[0][4])
-        self.assertIn('gpu-l4-s-2', run_cmd.call_args.args[0][4])
+        self.assertEqual(run_cmd.call_args.args[0][-2:], ['--unassign', 'gpu-l4-s-2'])
+
+    def test_session_url_extracts_colab_link(self):
+        sample = '[colab] Opening...\nhttps://colab.research.google.com/notebooks/empty.ipynb#datalabBackendUrl=ep1\n'
+        with patch.object(self.worker, 'auth_status', return_value={'logged_in': True}), \
+                patch.object(self.worker, '_run_command', return_value=(0, sample, False, False)) as run_cmd:
+            res = self.worker.session_url('gpu-monitor-a100-1')
+        self.assertEqual(run_cmd.call_args.args[0][-3:], ['url', '-s', 'gpu-monitor-a100-1'])
+        self.assertEqual(res['session'], 'gpu-monitor-a100-1')
+        self.assertTrue(res['url'].startswith('https://colab.research.google.com/'))
+
+    def test_colab_auth_ui_endpoints(self):
+        app = ui.App()
+        handler_type = ui.make_handler(app)
+
+        def make_handler(path, payload=None):
+            h = handler_type.__new__(handler_type)
+            h.server = SimpleNamespace(server_port=8765)
+            h.path = path
+            h.send = Mock()
+            if payload is None:
+                h.headers = {'Host': '127.0.0.1:8765'}
+            else:
+                body = json.dumps(payload).encode()
+                h.headers = {
+                    'Host': '127.0.0.1:8765',
+                    'Origin': 'http://127.0.0.1:8765',
+                    'Content-Type': 'application/json',
+                    'Content-Length': str(len(body)),
+                }
+                h.rfile = io.BytesIO(body)
+            return h
+
+        with patch.object(app.colab_monitor, 'auth_status', return_value={'logged_in': True, 'email': 'u@example.com'}):
+            h = make_handler('/api/colab-auth?refresh=1')
+            h.do_GET()
+            self.assertTrue(h.send.call_args.args[0]['logged_in'])
+
+        with patch.object(app.colab_monitor, 'start_auth', return_value={'auth_url': 'https://accounts.google.com/o/oauth2/auth'}):
+            h = make_handler('/api/colab-auth/start', {})
+            h.do_POST()
+            self.assertIn('accounts.google.com', h.send.call_args.args[0]['auth_url'])
+
+        with patch.object(app.colab_monitor, 'complete_auth', return_value={'logged_in': True, 'email': 'u@example.com'}) as comp:
+            h = make_handler('/api/colab-auth/complete', {'code': '4/abc'})
+            h.do_POST()
+            comp.assert_called_once_with('4/abc')
+
+        with patch.object(app.colab_monitor, 'session_url', return_value={'session': 'gpu-monitor-l4-1', 'url': 'https://colab.research.google.com/notebooks/empty.ipynb'}) as url_fn:
+            h = make_handler('/api/colab-session-url', {'session': 'gpu-monitor-l4-1'})
+            h.do_POST()
+            url_fn.assert_called_once_with('gpu-monitor-l4-1')
+            self.assertIn('colab.research.google.com', h.send.call_args.args[0]['url'])
 
     def test_run_starts_keepalive_when_enabled(self):
         self.worker._preflight = Mock()
@@ -268,7 +361,7 @@ class ColabTests(unittest.TestCase):
         worker = ColabMonitor(Path(self.temp.name), keepalive_interval=0.05)
         try:
             with patch.object(worker, '_ensure_remote_keepalive', return_value=('ok', 4242)), \
-                    patch.object(worker, '_session_kernel_state', side_effect=['busy', 'gone']):
+                    patch.object(worker, '_session_kernel_state', side_effect=['idle', 'busy', 'gone']):
                 worker.start_keepalive('gpu-monitor-a100-1', gpu_model='A100')
                 worker.keepalive_thread.join(timeout=2)
             ka = worker.snapshot()['keepalive']
@@ -278,10 +371,64 @@ class ColabTests(unittest.TestCase):
         finally:
             worker.stop_keepalive(remote=False)
 
+    def test_keepalive_survives_busy_timeouts_and_recovers_when_task_ends(self):
+        worker = ColabMonitor(Path(self.temp.name), keepalive_interval=0.02)
+        exec_results = [
+            (0, '', True, False),
+            (1, 'TimeoutError: timed out', False, False),
+            (0, '', True, False),
+            (0, '', True, False),
+            (0, '', True, False),
+            (0, '', True, False),
+            (0, 'keepalive started pid=8888\n', False, False),
+        ]
+        status_results = ['idle'] * len(exec_results) + ['gone']
+        try:
+            with patch.object(worker, '_session_kernel_state', side_effect=status_results), \
+                    patch.object(worker, '_exec_session', side_effect=exec_results):
+                worker.start_keepalive('gpu-monitor-a100-busy', gpu_model='A100')
+                worker.keepalive_thread.join(timeout=3)
+            logs = [row['text'] for row in worker.snapshot()['logs']]
+            self.assertTrue(any('内核忙碌中' in text for text in logs))
+            self.assertTrue(any('任务结束，已自动恢复后台 while 1 保活（PID 8888）' in text for text in logs))
+            self.assertEqual(worker.snapshot()['keepalive']['phase'], 'stopped')
+        finally:
+            worker.stop_keepalive(remote=False)
+
+    def test_keepalive_supports_multiple_sessions_concurrently(self):
+        import time
+        worker = ColabMonitor(Path(self.temp.name), keepalive_interval=10)
+        try:
+            with patch.object(worker, '_session_kernel_state', return_value='idle'), \
+                    patch.object(worker, '_ensure_remote_keepalive', side_effect=[('ok', 101), ('ok', 202)]), \
+                    patch.object(worker, '_exec_session', return_value=(0, 'keepalive stopped', False, False)):
+                worker.start_keepalive('gpu-monitor-a100-1', gpu_model='A100')
+                worker.start_keepalive('gpu-monitor-l4-2', gpu_model='L4')
+                for _ in range(50):
+                    snap = worker.snapshot()
+                    if snap['keepalive']['count'] == 2 and all(
+                        v['remote_pid'] is not None for v in snap['keepalives'].values()
+                    ):
+                        break
+                    time.sleep(0.02)
+                snap = worker.snapshot()
+                self.assertEqual(snap['keepalive']['count'], 2)
+                self.assertEqual(set(snap['keepalive']['sessions']), {'gpu-monitor-a100-1', 'gpu-monitor-l4-2'})
+                self.assertIn('已同时保活 2 台机器', snap['keepalive']['message'])
+
+                worker.stop_keepalive(session='gpu-monitor-a100-1', remote=True)
+                snap_after = worker.snapshot()
+                self.assertEqual(snap_after['keepalive']['count'], 1)
+                self.assertEqual(snap_after['keepalive']['sessions'], ['gpu-monitor-l4-2'])
+                self.assertTrue(snap_after['keepalives']['gpu-monitor-l4-2']['active'])
+        finally:
+            worker.stop_keepalive(remote=False)
+
     def test_keepalive_stop_executes_remote_cleanup(self):
         worker = ColabMonitor(Path(self.temp.name), keepalive_interval=10)
         try:
-            with patch.object(worker, '_ensure_remote_keepalive', return_value=('ok', 1234)), \
+            with patch.object(worker, '_session_kernel_state', return_value='idle'), \
+                    patch.object(worker, '_ensure_remote_keepalive', return_value=('ok', 1234)), \
                     patch.object(worker, '_exec_session', return_value=(0, 'keepalive stopped', False, False)) as exec_mock:
                 worker.start_keepalive('gpu-monitor-l4-1', gpu_model='L4')
                 for _ in range(40):
@@ -340,8 +487,14 @@ class ColabTests(unittest.TestCase):
         with patch.object(app.colab_monitor, 'stop_keepalive') as stop_ka:
             ka_stop_h = make_handler('/api/colab-keepalive/stop', {})
             ka_stop_h.do_POST()
-            stop_ka.assert_called_once_with(remote=True)
+            stop_ka.assert_called_once_with(session=None, remote=True)
             self.assertTrue(ka_stop_h.send.call_args.args[0]['ok'])
+
+        with patch.object(app.colab_monitor, 'stop_keepalive') as stop_ka:
+            ka_stop_one = make_handler('/api/colab-keepalive/stop', {'session': 'gpu-monitor-l4-1'})
+            ka_stop_one.do_POST()
+            stop_ka.assert_called_once_with(session='gpu-monitor-l4-1', remote=True)
+            self.assertTrue(ka_stop_one.send.call_args.args[0]['ok'])
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -357,7 +510,7 @@ class ColabTests(unittest.TestCase):
         worker = ColabMonitor(Path(self.temp.name), keepalive_interval=0.05)
         try:
             with patch.object(worker, '_ensure_remote_keepalive', side_effect=[ValueError('booting'), ('ok', 777)]), \
-                    patch.object(worker, '_session_kernel_state', return_value='gone'):
+                    patch.object(worker, '_session_kernel_state', side_effect=['idle', 'idle', 'gone']):
                 worker.start_keepalive('gpu-monitor-l4-1', gpu_model='L4')
                 worker.keepalive_thread.join(timeout=2)
             self.assertEqual(worker.snapshot()['keepalive']['phase'], 'stopped')

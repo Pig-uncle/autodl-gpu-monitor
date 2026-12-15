@@ -1,12 +1,20 @@
-"""Colab GPU allocation, usage inspection, and keep-alive via WSL Colab CLI."""
+"""Colab GPU allocation, usage inspection, OAuth login, and keep-alive via bundled Colab CLI."""
 import copy
+import importlib.resources
+import json
+import os
+from pathlib import Path
 import re
-import shlex
 import subprocess
+import sys
 import threading
 import time
+from urllib.parse import urlparse
+
+import requests
 
 
+ROOT = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent
 GPU_MODELS = ('T4', 'L4', 'G4', 'H100', 'A100')
 RETRY_SECONDS = 5
 ALLOCATE_TIMEOUT = 120
@@ -81,28 +89,82 @@ class ColabMonitor:
         self.stop_event = threading.Event()
         self.thread = None
         self.process = None
-        self.keepalive_stop = threading.Event()
-        self.keepalive_thread = None
-        self.auto_keepalive = True
-        self.usage_info = None
-        self.status = {'platform': 'colab', 'phase': 'idle', 'message': '等待开始',
-                       'attempts': 0, 'started_at': None, 'result': None, 'logs': []}
-        self.keepalive_status = {
+        self.keepalives = {}
+        self._last_keepalive_session = None
+        self._last_keepalive_status = {
             'active': False, 'phase': 'idle', 'session': None,
             'gpu_model': None, 'remote_pid': None, 'last_ping_at': None,
-            'message': '尚未开启后台保活',
+            'busy': False, 'message': '尚未开启后台保活',
         }
+        self.auto_keepalive = True
+        self.usage_info = None
+        self._last_skip_reason = None
+        self._pending_oauth_flow = None
+        self._auth_cache = None
+        self._auth_checked_at = 0.0
+        self.status = {'platform': 'colab', 'phase': 'idle', 'message': '等待开始',
+                       'attempts': 0, 'started_at': None, 'result': None, 'logs': []}
+
+    @property
+    def keepalive_thread(self):
+        with self.lock:
+            if self._last_keepalive_session and self._last_keepalive_session in self.keepalives:
+                return self.keepalives[self._last_keepalive_session]['thread']
+            for entry in reversed(list(self.keepalives.values())):
+                return entry['thread']
+            return None
+
+    def _keepalive_summary_locked(self):
+        items = {}
+        active_sessions = []
+        active_statuses = []
+        for sess, entry in self.keepalives.items():
+            st = copy.deepcopy(entry['status'])
+            is_alive = bool(entry['thread'] and entry['thread'].is_alive())
+            st['active'] = is_alive
+            items[sess] = st
+            if is_alive:
+                active_sessions.append(sess)
+                active_statuses.append(st)
+        if len(active_statuses) == 1:
+            st = active_statuses[0]
+            summary = copy.deepcopy(st)
+            summary['sessions'] = list(active_sessions)
+            summary['count'] = 1
+        elif len(active_statuses) > 1:
+            busy_count = sum(1 for st in active_statuses if st.get('busy'))
+            pings = [st['last_ping_at'] for st in active_statuses if st.get('last_ping_at')]
+            busy_note = f'（其中 {busy_count} 台内核忙碌，任务结束后自动恢复）' if busy_count else ''
+            summary = {
+                'active': True,
+                'phase': 'running',
+                'session': active_sessions[0],
+                'sessions': list(active_sessions),
+                'count': len(active_sessions),
+                'gpu_model': None,
+                'remote_pid': None,
+                'last_ping_at': max(pings) if pings else None,
+                'busy': busy_count == len(active_statuses),
+                'message': f'已同时保活 {len(active_sessions)} 台机器{busy_note}（每 {int(self.keepalive_interval)} 秒检查，不阻塞内核）。',
+            }
+        else:
+            summary = copy.deepcopy(self._last_keepalive_status)
+            summary['active'] = False
+            summary['sessions'] = []
+            summary['count'] = 0
+        summary['auto'] = self.auto_keepalive
+        return summary, items
 
     def snapshot(self):
         with self.lock:
             data = copy.deepcopy(self.status)
             data['active'] = bool(self.thread and self.thread.is_alive())
-            keepalive = copy.deepcopy(self.keepalive_status)
-            keepalive['active'] = bool(self.keepalive_thread and self.keepalive_thread.is_alive())
-            keepalive['auto'] = self.auto_keepalive
+            keepalive, keepalives = self._keepalive_summary_locked()
             data['keepalive'] = keepalive
+            data['keepalives'] = keepalives
             data['auto_keepalive'] = self.auto_keepalive
             data['usage'] = copy.deepcopy(self.usage_info)
+            data['colab_auth'] = copy.deepcopy(self._auth_cache)
             return data
 
     def set_auto_keepalive(self, enabled):
@@ -157,34 +219,192 @@ class ColabMonitor:
         return _ANSI_RE.sub('', text)
 
     @staticmethod
-    def _wsl_shell(script):
-        return ['wsl.exe', '-e', 'sh', '-lc', script]
+    def _cli_env(extra=None):
+        env = os.environ.copy()
+        env['COLUMNS'] = '200'
+        env['PYTHONUTF8'] = '1'
+        env['PYTHONIOENCODING'] = 'utf-8'
+        if extra:
+            env.update(extra)
+        return env
 
-    @staticmethod
-    def _wsl_command(model=None, session=None):
-        if model is None:
-            return ['wsl.exe', '-e', 'sh', '-lc',
-                    'command -v colab >/dev/null 2>&1 && colab --help >/dev/null']
+    @classmethod
+    def _colab_command(cls, *args):
+        if getattr(sys, 'frozen', False):
+            exe = ROOT / 'colab-cli.exe'
+            if exe.exists():
+                return [str(exe), *args]
+        entry = ROOT / 'colab_cli_entry.py'
+        return [sys.executable, str(entry), *args]
+
+    @classmethod
+    def _allocate_command(cls, model, session):
         if model not in GPU_MODELS:
             raise ValueError('Colab GPU 型号无效')
-        command = (f'COLUMNS=200 COLAB_CLI_ASSIGN_RETRIES=0 exec colab new '
-                   f'--session {shlex.quote(session)} --gpu {model}')
-        return ['wsl.exe', '-e', 'sh', '-lc', command]
+        return cls._colab_command('new', '--session', session, '--gpu', model)
+
+    @staticmethod
+    def _load_colab_oauth_config():
+        config_res = importlib.resources.files('colab_cli').joinpath('oauth_config.json')
+        if not config_res.is_file():
+            raise ValueError('内置 Colab OAuth 配置文件缺失，请重新安装程序。')
+        return json.loads(config_res.read_text(encoding='utf-8'))
+
+    @staticmethod
+    def _fetch_google_email(access_token):
+        if not access_token:
+            return None
+        try:
+            resp = requests.get(
+                'https://www.googleapis.com/oauth2/v3/userinfo',
+                headers={'Authorization': f'Bearer {access_token}'},
+                timeout=6,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                return data.get('email') if isinstance(data, dict) else None
+        except Exception:
+            pass
+        return None
+
+    def auth_status(self, force=False):
+        with self.lock:
+            if not force and self._auth_cache is not None and (time.monotonic() - self._auth_checked_at) < 60:
+                return copy.deepcopy(self._auth_cache)
+
+        result = {'logged_in': False, 'email': None, 'message': '尚未登录 Google Colab'}
+        try:
+            from colab_cli import auth as colab_auth
+            from google.auth.transport.requests import Request as GoogleRequest
+            from google.oauth2.credentials import Credentials
+
+            token_json = colab_auth._get_token_from_keyring()
+            if token_json:
+                creds = Credentials.from_authorized_user_info(
+                    json.loads(token_json), colab_auth.PUBLIC_SCOPES
+                )
+                if creds and creds.expired and creds.refresh_token:
+                    try:
+                        creds.refresh(GoogleRequest())
+                        colab_auth._save_token_to_keyring(creds.to_json())
+                    except Exception:
+                        creds = None
+                if creds and creds.valid:
+                    email = self._fetch_google_email(getattr(creds, 'token', None))
+                    result = {
+                        'logged_in': True,
+                        'email': email,
+                        'message': f'已登录 Google Colab（{email}）' if email else '已登录 Google Colab',
+                    }
+        except Exception as exc:
+            result = {'logged_in': False, 'email': None, 'message': f'检测 Colab 登录状态失败：{exc}'}
+
+        with self.lock:
+            self._auth_cache = copy.deepcopy(result)
+            self._auth_checked_at = time.monotonic()
+        return result
+
+    def start_auth(self):
+        try:
+            from colab_cli import auth as colab_auth
+            from google_auth_oauthlib.flow import InstalledAppFlow
+        except ImportError as exc:
+            raise ValueError('内置 Google Colab CLI 未安装，无法发起登录授权。') from exc
+
+        client_config = self._load_colab_oauth_config()
+        flow = InstalledAppFlow.from_client_config(client_config, colab_auth.PUBLIC_SCOPES)
+        flow.redirect_uri = colab_auth.REMOTE_REDIRECT_URI
+        auth_url, _ = flow.authorization_url(prompt='consent', token_usage='remote')
+        with self.lock:
+            self._pending_oauth_flow = flow
+        return {'auth_url': auth_url}
+
+    def complete_auth(self, code):
+        if not isinstance(code, str) or not code.strip():
+            raise ValueError('请粘贴 Google 页面显示的授权码')
+        with self.lock:
+            flow = self._pending_oauth_flow
+        if flow is None:
+            raise ValueError('请先点击「获取授权链接」打开 Google 授权页面')
+        try:
+            from colab_cli import auth as colab_auth
+            flow.fetch_token(code=code.strip())
+            colab_auth._save_token_to_keyring(flow.credentials.to_json())
+        except Exception as exc:
+            raise ValueError(f'Google Colab 授权失败，请核对授权码是否完整或重新获取链接：{exc}') from exc
+        with self.lock:
+            self._pending_oauth_flow = None
+            self._auth_cache = None
+            self._auth_checked_at = 0.0
+        status = self.auth_status(force=True)
+        self.log(status['message'])
+        return status
+
+    def logout_auth(self):
+        try:
+            import keyring
+            from colab_cli import auth as colab_auth
+            try:
+                keyring.delete_password(colab_auth.KEYRING_SERVICE_NAME, colab_auth.KEYRING_USERNAME)
+            except Exception:
+                pass
+        except ImportError:
+            pass
+        result = {'logged_in': False, 'email': None, 'message': '已退出 Google Colab 登录'}
+        with self.lock:
+            self._pending_oauth_flow = None
+            self._auth_cache = copy.deepcopy(result)
+            self._auth_checked_at = time.monotonic()
+        self.log('已退出 Google Colab 登录。')
+        return result
 
     def _preflight(self):
         try:
-            result = subprocess.run(self._wsl_command(), capture_output=True,
-                                    stdin=subprocess.DEVNULL, timeout=20, check=False)
+            result = subprocess.run(
+                self._colab_command('--help'),
+                capture_output=True, stdin=subprocess.DEVNULL,
+                env=self._cli_env(), timeout=20, check=False,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise ValueError('无法启动 WSL，请确认已安装并可正常运行。') from exc
+            raise ValueError('无法启动内置 Google Colab CLI，请确认程序文件完整。') from exc
         if result.returncode:
-            raise ValueError('WSL 中未找到可运行的 Colab CLI。请先在 WSL 执行 colab 登录并确认命令可用。')
-        self.log('WSL 与 Colab CLI 检查通过；不会在预检中申请 GPU。')
+            raise ValueError('内置 Google Colab CLI 检查失败，请重新安装程序或执行依赖安装。')
+        auth = self.auth_status()
+        if not auth.get('logged_in'):
+            raise ValueError('尚未登录 Google Colab，请先点击「登录 Google Colab」完成授权。')
+        self.log('内置 Google Colab CLI 与登录状态检查通过；不会在预检中申请 GPU。')
+
+    _AUTH_ERROR_TERMS = (
+        'oauth', 'credential', 'unauthorized', 'authentication', 'not logged in',
+        'enter the authorization code', 'eof when reading a line',
+    )
+    _NETWORK_ERROR_TOKENS = (
+        'remotedisconnected', 'remote end closed connection',
+        'sslerror', 'ssleoferror', 'unexpected_eof_while_reading',
+        'eof occurred in violation of protocol',
+        'connectionerror', 'connection aborted', 'connectionreseterror',
+        'connection reset by peer', 'connectionrefusederror', 'connection refused',
+        'connecttimeout', 'connecttimeouterror', 'connect timed out',
+        'newconnectionerror', 'maxretryerror', 'protocolerror',
+        'chunkedencodingerror', 'proxyerror', 'unable to connect to proxy',
+        'brokenpipeerror', 'broken pipe',
+        'nameresolutionerror', 'temporary failure in name resolution',
+        'failed to establish a new connection',
+    )
+
+    @classmethod
+    def _text_variants(cls, text):
+        lowered = cls._strip_ansi(text).lower()
+        return (re.sub(r'\s+', ' ', lowered), re.sub(r'[\r\n]+', '', lowered))
+
+    @classmethod
+    def _is_auth_error(cls, variants):
+        return any(term in item for item in variants for term in cls._AUTH_ERROR_TERMS)
 
     @classmethod
     def _unavailable(cls, output):
-        text = cls._strip_ansi(output).lower()
-        variants = (re.sub(r'\s+', ' ', text), re.sub(r'[\r\n]+', '', text))
+        variants = cls._text_variants(output)
         tokens = (
             'serviceunavailable', 'service unavailable',
             'badgateway', 'bad gateway',
@@ -200,13 +420,22 @@ class ColabMonitor:
         )
 
     @classmethod
+    def _transient_network_error(cls, output):
+        variants = cls._text_variants(output)
+        if cls._is_auth_error(variants):
+            return False
+        return any(
+            token in item
+            for item in variants
+            for token in cls._NETWORK_ERROR_TOKENS
+        )
+
+    @classmethod
     def _failure_message(cls, output):
         text = cls._strip_ansi(output).strip()
-        lowered = text.lower()
-        variants = (re.sub(r'\s+', ' ', lowered), re.sub(r'[\r\n]+', '', lowered))
-        if any(term in item for item in variants for term in (
-                'oauth', 'credential', 'unauthorized', 'authentication', 'not logged in')):
-            message = 'Colab 登录状态异常，请在 WSL 中重新登录 Colab CLI。'
+        variants = cls._text_variants(text)
+        if cls._is_auth_error(variants):
+            message = 'Colab 登录状态异常，请在页面中点击「登录 Google Colab」重新登录授权。'
         else:
             message = 'Colab CLI 申请失败，已停止以避免误判。'
         safe = re.sub(r'(?i)(bearer\s+)[^\s,;]+', r'\1[redacted]', text)
@@ -217,16 +446,17 @@ class ColabMonitor:
         return f'{message} CLI 输出：{detail}' if detail else message
 
     def _run_command(self, cmd, timeout, stdin_text=None, stop_event=None,
-                     track_process=False):
+                     track_process=False, extra_env=None):
         stdin_mode = subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL
         try:
             process = subprocess.Popen(
                 cmd, stdin=stdin_mode,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                 encoding='utf-8', errors='replace',
+                env=self._cli_env(extra_env),
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except OSError as exc:
-            raise ValueError(f'启动 WSL 中的 Colab CLI 失败：{exc}') from exc
+            raise ValueError(f'启动内置 Google Colab CLI 失败：{exc}') from exc
         if stdin_text is not None:
             try:
                 process.stdin.write(stdin_text)
@@ -283,18 +513,25 @@ class ColabMonitor:
         return process.returncode, output, timed_out, cancelled
 
     def _allocate(self, model):
+        self._last_skip_reason = None
         session = f'gpu-monitor-{model.lower()}-{int(time.time())}'
         returncode, output, timed_out, cancelled = self._run_command(
-            self._wsl_command(model, session), self.allocate_timeout,
-            stop_event=self.stop_event, track_process=True)
+            self._allocate_command(model, session), self.allocate_timeout,
+            stop_event=self.stop_event, track_process=True,
+            extra_env={'COLAB_CLI_ASSIGN_RETRIES': '0'})
         if returncode == 0:
             return session, output
         if cancelled or self.stop_event.is_set():
             return None, output
         if timed_out:
+            self._last_skip_reason = 'timeout'
             self.log(f'Colab {model} 单次申请超时（{self.allocate_timeout} 秒），跳过并继续下一型号。')
             return False, output
         if self._unavailable(output):
+            return False, output
+        if self._transient_network_error(output):
+            self._last_skip_reason = 'network'
+            self.log(f'Colab {model} 申请时网络/代理连接中断，跳过并继续下一型号。')
             return False, output
         raise ValueError(f'申请 {model}：{self._failure_message(output)}')
 
@@ -346,19 +583,44 @@ class ColabMonitor:
         }
 
     def query_usage(self):
-        script = (
-            "COLUMNS=200 colab usage; u_rc=$?; "
-            "printf '\\n__COLAB_SESSIONS__\\n'; "
-            "COLUMNS=200 colab sessions; s_rc=$?; "
-            "printf '\\n__COLAB_RC__:%s:%s\\n' \"$u_rc\" \"$s_rc\""
-        )
-        _, output, timed_out, _ = self._run_command(self._wsl_shell(script), timeout=30)
-        if timed_out:
-            raise ValueError('查询 Colab 计算单元与机器超时。')
-        info = self._parse_usage_and_sessions(output)
+        auth = self.auth_status()
+        if not auth.get('logged_in'):
+            raise ValueError('尚未登录 Google Colab，请先点击「登录 Google Colab」完成授权。')
+        u_rc, u_out, u_timed_out, _ = self._run_command(self._colab_command('usage'), timeout=30)
+        if u_timed_out:
+            raise ValueError('查询 Colab 计算单元超时。')
+        s_rc, s_out, s_timed_out, _ = self._run_command(self._colab_command('sessions'), timeout=30)
+        if s_timed_out:
+            raise ValueError('查询 Colab 运行中机器超时。')
+        combined = f'{u_out}\n__COLAB_SESSIONS__\n{s_out}\n__COLAB_RC__:{u_rc}:{s_rc}\n'
+        info = self._parse_usage_and_sessions(combined)
         with self.lock:
             self.usage_info = copy.deepcopy(info)
         return info
+
+    def session_url(self, session):
+        if not isinstance(session, str) or not _VALID_ID_RE.fullmatch(session.strip()):
+            raise ValueError('会话名称无效')
+        session = session.strip()
+        auth = self.auth_status()
+        if not auth.get('logged_in'):
+            raise ValueError('尚未登录 Google Colab，请先点击「登录 Google Colab」完成授权。')
+        returncode, output, timed_out, _ = self._run_command(
+            self._colab_command('url', '-s', session), timeout=20
+        )
+        if timed_out:
+            raise ValueError('获取 Colab 网页链接超时。')
+        clean = self._strip_ansi(output)
+        if returncode != 0:
+            raise ValueError(f'获取 Colab 网页链接失败：{self._failure_message(clean)}')
+        match = re.search(r'https://[^\s]+', clean)
+        if not match:
+            raise ValueError('未从 Colab CLI 输出中解析到网页链接。')
+        url = match.group(0).strip()
+        host = urlparse(url).hostname or ''
+        if not host.endswith('.google.com'):
+            raise ValueError('返回的 Colab 网页链接域名异常。')
+        return {'session': session, 'url': url}
 
     def stop_session(self, session, endpoint=None):
         if not isinstance(session, str) or not session.strip():
@@ -373,21 +635,17 @@ class ColabMonitor:
         if session == '?' and not endpoint:
             raise ValueError('未记录名称的会话需要提供 endpoint')
 
-        with self.lock:
-            active_ka = self.keepalive_status.get('session')
-            ka_running = bool(self.keepalive_thread and self.keepalive_thread.is_alive())
-        if ka_running and session != '?' and active_ka == session:
-            self.stop_keepalive(remote=False)
+        if session != '?':
+            with self.lock:
+                entry = self.keepalives.get(session)
+                ka_running = bool(entry and entry['thread'] and entry['thread'].is_alive())
+            if ka_running:
+                self.stop_keepalive(session=session, remote=False)
 
         if session != '?':
-            cmd = self._wsl_shell(f'COLUMNS=200 exec colab stop -s {shlex.quote(session)}')
+            cmd = self._colab_command('stop', '-s', session)
         else:
-            py_cmd = (
-                'PY=$(sed -n "1s/^#!//p" "$(command -v colab)"); '
-                'exec "$PY" -c "import sys; from colab_cli.common import state; '
-                f'state.client.unassign(sys.argv[1])" {shlex.quote(endpoint)}'
-            )
-            cmd = self._wsl_shell(py_cmd)
+            cmd = self._colab_command('--unassign', endpoint)
         returncode, output, timed_out, _ = self._run_command(cmd, timeout=30)
         if timed_out:
             raise ValueError('停止 Colab 机器超时。')
@@ -396,9 +654,7 @@ class ColabMonitor:
         self.log(f'Colab 会话 {session if session != "?" else endpoint} 已停止释放。')
 
     def _exec_session(self, session, code, timeout=30):
-        cmd = self._wsl_shell(
-            f'COLUMNS=200 exec colab exec -s {shlex.quote(session)} --timeout 15'
-        )
+        cmd = self._colab_command('exec', '-s', session, '--timeout', '15')
         return self._run_command(cmd, timeout=timeout, stdin_text=code)
 
     def _ensure_remote_keepalive(self, session):
@@ -406,19 +662,21 @@ class ColabMonitor:
             session, _KEEPALIVE_START_CODE, timeout=45
         )
         if timed_out:
-            raise ValueError('发送 Colab 保活心跳超时。')
+            return 'busy', None
         clean = self._strip_ansi(output)
         if returncode != 0:
             lowered = clean.lower()
             if 'not found' in lowered or 'lost' in lowered:
                 return 'gone', None
+            if 'timed out' in lowered or 'timeout' in lowered:
+                return 'busy', None
             raise ValueError(self._failure_message(clean))
         pid_match = re.search(r'keepalive\s+(?:started|running)\s+pid=(\d+)', clean)
         pid = int(pid_match.group(1)) if pid_match else None
         return 'ok', pid
 
     def _session_kernel_state(self, session):
-        cmd = self._wsl_shell(f'COLUMNS=200 exec colab status -s {shlex.quote(session)}')
+        cmd = self._colab_command('status', '-s', session)
         returncode, output, timed_out, _ = self._run_command(cmd, timeout=20)
         if timed_out:
             return 'unknown'
@@ -437,118 +695,164 @@ class ColabMonitor:
         if not isinstance(session, str) or not _VALID_ID_RE.fullmatch(session.strip()):
             raise ValueError('无效的 Colab 会话名称，无法开启保活')
         session = session.strip()
-        self.stop_keepalive(remote=False)
         with self.lock:
-            self.keepalive_stop = threading.Event()
-            stop_event = self.keepalive_stop
-            self.keepalive_status.update(
-                active=True, phase='starting', session=session, gpu_model=gpu_model,
-                remote_pid=None, last_ping_at=None,
-                message=f'正在为会话 {session} 启动后台 while 1 保活…',
-            )
-            self.keepalive_thread = threading.Thread(
-                target=self._keepalive_loop, args=(session, stop_event),
-                name='colab-keepalive', daemon=True,
-            )
-            self.keepalive_thread.start()
-
-    def stop_keepalive(self, remote=True):
-        with self.lock:
-            stop_event = self.keepalive_stop
-            thread = self.keepalive_thread
-            session = self.keepalive_status.get('session')
-            was_running = bool(thread and thread.is_alive())
-            stop_event.set()
-        if thread and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=3)
-        if remote and session and was_running:
-            try:
-                self._exec_session(session, _KEEPALIVE_STOP_CODE, timeout=20)
-            except Exception:
-                pass
-        with self.lock:
-            self.keepalive_status.update(
-                active=False, phase='stopped', remote_pid=None,
-                message='后台保活已停止。',
-            )
-        if was_running:
-            self.log(f'Colab 会话 {session} 后台保活已停止。')
-
-    def _finish_keepalive_state(self, phase, message):
-        with self.lock:
-            self.keepalive_status.update(
-                active=False, phase=phase, remote_pid=None, message=message,
-            )
-
-    def _keepalive_loop(self, session, stop_event):
-        retry_delay = min(5.0, max(0.05, self.keepalive_interval))
-        pid = None
-        last_err = None
-        for attempt in range(3):
-            if stop_event.is_set():
+            existing = self.keepalives.get(session)
+            if existing and existing['thread'] and existing['thread'].is_alive():
                 return
-            try:
-                state, pid = self._ensure_remote_keepalive(session)
-            except Exception as exc:
-                last_err = exc
-                if attempt < 2 and not stop_event.wait(retry_delay):
+            stop_event = threading.Event()
+            status = {
+                'active': True, 'phase': 'starting', 'session': session,
+                'gpu_model': gpu_model, 'remote_pid': None, 'last_ping_at': None,
+                'busy': False, 'message': f'正在为会话 {session} 启动后台 while 1 保活…',
+            }
+            entry = {'stop': stop_event, 'thread': None, 'status': status}
+            thread = threading.Thread(
+                target=self._keepalive_loop, args=(session, stop_event, entry),
+                name=f'colab-keepalive-{session}', daemon=True,
+            )
+            entry['thread'] = thread
+            self.keepalives[session] = entry
+            self._last_keepalive_session = session
+            thread.start()
+
+    def stop_keepalive(self, session=None, remote=True):
+        if session is not None:
+            if not isinstance(session, str) or not session.strip():
+                raise ValueError('无效的 Colab 会话名称')
+            targets = [session.strip()]
+        else:
+            with self.lock:
+                targets = list(self.keepalives.keys())
+
+        stopped_entries = []
+        with self.lock:
+            for sess in targets:
+                entry = self.keepalives.get(sess)
+                if not entry:
                     continue
-                if not stop_event.is_set():
-                    self._finish_keepalive_state('error', f'后台保活启动失败：{last_err}')
-                    self.log(f'Colab 会话 {session} 保活启动失败：{last_err}')
-                return
-            if state == 'gone':
-                self._finish_keepalive_state('stopped', '会话已失效或已释放，保活已停止。')
-                return
-            break
+                was_running = bool(entry['thread'] and entry['thread'].is_alive())
+                was_busy = bool(entry['status'].get('busy'))
+                entry['stop'].set()
+                stopped_entries.append((sess, entry, was_running, was_busy))
 
+        current = threading.current_thread()
+        for sess, entry, was_running, was_busy in stopped_entries:
+            thread = entry['thread']
+            if thread and thread.is_alive() and thread is not current:
+                thread.join(timeout=3)
+            if remote and was_running and not was_busy:
+                try:
+                    self._exec_session(sess, _KEEPALIVE_STOP_CODE, timeout=20)
+                except Exception:
+                    pass
+            with self.lock:
+                entry['status'].update(
+                    active=False, phase='stopped', remote_pid=None, busy=False,
+                    message='后台保活已停止。',
+                )
+                self._last_keepalive_status = copy.deepcopy(entry['status'])
+                if self.keepalives.get(sess) is entry:
+                    self.keepalives.pop(sess, None)
+            if was_running:
+                self.log(f'Colab 会话 {sess} 后台保活已停止。')
+
+        if not stopped_entries and session is None:
+            with self.lock:
+                self._last_keepalive_status.update(
+                    active=False, phase='stopped', remote_pid=None, busy=False,
+                    message='后台保活已停止。',
+                )
+
+    def _finish_keepalive_state(self, session, entry, phase, message):
         with self.lock:
-            self.keepalive_status.update(
-                active=True, phase='running', remote_pid=pid,
-                last_ping_at=time.time(),
-                message=f'后台 while 1 保活运行中（每 {int(self.keepalive_interval)} 秒心跳，不阻塞内核）。',
+            entry['status'].update(
+                active=False, phase=phase, remote_pid=None, busy=False, message=message,
             )
-        self.log(f'Colab 会话 {session} 已开启后台 while 1 保活（PID {pid or "?"}）。')
+            self._last_keepalive_status = copy.deepcopy(entry['status'])
+            if self.keepalives.get(session) is entry:
+                self.keepalives.pop(session, None)
 
+    def _keepalive_loop(self, session, stop_event, entry):
+        retry_delay = min(5.0, max(0.05, self.keepalive_interval))
+        announced_pid = None
+        announced_busy = False
         failures = 0
-        while not stop_event.wait(self.keepalive_interval):
+        first_cycle = True
+
+        while not stop_event.is_set():
+            if not first_cycle:
+                wait_seconds = retry_delay if failures > 0 and announced_pid is None and not announced_busy else self.keepalive_interval
+                if stop_event.wait(wait_seconds):
+                    return
+            first_cycle = False
+
             try:
                 kstate = self._session_kernel_state(session)
                 if kstate == 'gone':
-                    self._finish_keepalive_state('stopped', '会话已失效或已释放，保活自动停止。')
+                    msg = '会话已失效或已释放，保活自动停止。'
+                    self._finish_keepalive_state(session, entry, 'stopped', msg)
                     self.log(f'Colab 会话 {session} 已停止，后台保活结束。')
                     return
                 if kstate == 'busy':
                     failures = 0
                     with self.lock:
-                        self.keepalive_status.update(
-                            active=True, phase='running', last_ping_at=time.time(),
-                            message='内核忙碌中（用户任务运行中），跳过本次保活心跳。',
+                        entry['status'].update(
+                            active=True, phase='running', busy=True,
+                            last_ping_at=time.time(),
+                            message='内核忙碌中（用户任务运行中），任务结束后将自动恢复后台保活。',
                         )
+                    if not announced_busy:
+                        announced_busy = True
+                        self.log(f'Colab 会话 {session} 内核忙碌中（任务运行中），将在任务结束后自动恢复保活。')
                     continue
+
                 state, pid = self._ensure_remote_keepalive(session)
                 if state == 'gone':
-                    self._finish_keepalive_state('stopped', '会话已失效或已释放，保活自动停止。')
+                    msg = '会话已失效或已释放，保活自动停止。'
+                    self._finish_keepalive_state(session, entry, 'stopped', msg)
+                    self.log(f'Colab 会话 {session} 已停止，后台保活结束。')
                     return
+                if state == 'busy':
+                    failures = 0
+                    with self.lock:
+                        entry['status'].update(
+                            active=True, phase='running', busy=True,
+                            last_ping_at=time.time(),
+                            message='内核忙碌中（用户任务运行中），任务结束后将自动恢复后台保活。',
+                        )
+                    if not announced_busy:
+                        announced_busy = True
+                        self.log(f'Colab 会话 {session} 内核忙碌中（任务运行中），将在任务结束后自动恢复保活。')
+                    continue
+
                 failures = 0
+                was_busy = announced_busy
+                announced_busy = False
                 with self.lock:
-                    self.keepalive_status.update(
-                        active=True, phase='running', remote_pid=pid,
+                    entry['status'].update(
+                        active=True, phase='running', busy=False, remote_pid=pid,
                         last_ping_at=time.time(),
                         message=f'后台 while 1 保活运行中（每 {int(self.keepalive_interval)} 秒心跳，不阻塞内核）。',
                     )
+                if announced_pid != pid or was_busy:
+                    announced_pid = pid
+                    if was_busy:
+                        self.log(f'Colab 会话 {session} 任务结束，已自动恢复后台 while 1 保活（PID {pid or "?"}）。')
+                    else:
+                        self.log(f'Colab 会话 {session} 已开启后台 while 1 保活（PID {pid or "?"}）。')
             except Exception as exc:
                 if stop_event.is_set():
                     return
-                failures += 1
-                if failures >= 5:
-                    self._finish_keepalive_state('error', f'后台保活连续失败（{failures} 次）：{exc}')
-                    self.log(f'Colab 会话 {session} 保活连续失败已停止：{exc}')
+                err_text = str(exc)
+                if '登录状态异常' in err_text:
+                    self._finish_keepalive_state(session, entry, 'error', f'后台保活已停止：{err_text}')
+                    self.log(f'Colab 会话 {session} 保活停止：{err_text}')
                     return
+                failures += 1
                 with self.lock:
-                    self.keepalive_status.update(
+                    entry['status'].update(
                         active=True, phase='running',
-                        message=f'保活心跳临时异常（第 {failures}/5 次重试）：{exc}',
+                        message=f'保活心跳临时异常（第 {failures} 次，将继续重试）：{err_text}',
                     )
 
     def _run(self, models, keep_alive=False):
@@ -562,11 +866,13 @@ class ColabMonitor:
                         self.status['attempts'] += 1
                     self.phase('new')
                     self.log(f'尝试申请 Colab {model}；CLI 内部重试已设为 0。')
+                    self._last_skip_reason = None
                     result, output = self._allocate(model)
                     if result is None:
                         return
                     if result is False:
-                        self.log(f'Colab {model} 当前不可分配，跳过并继续下一型号。')
+                        if not self._last_skip_reason:
+                            self.log(f'Colab {model} 当前不可分配，跳过并继续下一型号。')
                         continue
                     with self.lock:
                         self.status['result'] = {

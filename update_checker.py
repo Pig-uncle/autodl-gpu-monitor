@@ -44,9 +44,12 @@ def windows_release(row):
     assets = row.get('assets')
     if version is None or type(prerelease) is not bool or not isinstance(assets, list):
         return None
-    expected_name = f'AutoDL-GPU-Monitor-Windows-{tag}.zip'
+    expected_names = {
+        f'AutoDL-GPU-Monitor-Windows-{tag}.zip',
+        f'AutoDL-GPU-Monitor-Setup-{tag}.exe',
+    }
     for asset in assets:
-        if (isinstance(asset, dict) and asset.get('name') == expected_name
+        if (isinstance(asset, dict) and asset.get('name') in expected_names
                 and asset.get('state') == 'uploaded' and type(asset.get('size')) is int
                 and asset['size'] > 0):
             return Release(version, tag, prerelease)

@@ -1,14 +1,22 @@
 .venv/
-venv/
 .local/
 __pycache__/
-*.py[cod]
+*.pyc
+autodl-console.html
 config.local.json
+/venv/
+config.py
+config copy.json
+.idea/
 build/
 build-colab/
+build-release/
 dist/
 dist-colab/
+dist-release/
+release/
 share_build/
 *.spec
+!AutoDL-Monitor.spec
 *.zip
-.idea/
+*.exe
